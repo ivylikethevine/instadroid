@@ -62,8 +62,9 @@ These are known and documented, not vulnerabilities in themselves:
 - **ADB is unauthenticated.** redroid's adbd runs with `ro.adb.secure=0`, and compose publishes it
   on `127.0.0.1:5555`. Anyone who can reach that port can fully control the device, including the
   logged-in Instagram session. Never publish it beyond loopback.
-- **redroid runs privileged**, as redroid requires. A compromise of the Android container should be
-  treated as a compromise of the host.
+- **redroid runs privileged**, as redroid requires, and with `no-new-privileges` off, even where the
+  Docker daemon turns it on by default. A compromise of the Android container should be treated as a
+  compromise of the host.
 - **The Instagram APK comes from APKPure**, a third-party mirror, via `apkeep`. Android checks an
   update's signature against the installed app, but a fresh install trusts whatever APKPure served.
   apkeep refuses APKPure downloads without `-o acknowledge_dangers=true`, citing modified APKs found
