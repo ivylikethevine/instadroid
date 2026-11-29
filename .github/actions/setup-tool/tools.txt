@@ -62,7 +62,7 @@ actionlint|1.7.12|tar.gz|https://github.com/rhysd/actionlint/releases/download/v
 # Every target installs zizmor from here, never from a Python lock: the shared
 # workflows' inline ignores hold on this version, and another can read them
 # differently (1.31.0 missed one on `on:` that 1.31.1 honours).
-zizmor|1.32.0|tar.gz|https://github.com/zizmorcore/zizmor/releases/download/v%v/zizmor-x86_64-unknown-linux-gnu.tar.gz|--version|github:zizmorcore/zizmor||bb110cc765eca9cd7efb2e284a956be5974c60027b0970f16397d86208a9957b
+zizmor|1.33.0|tar.gz|https://github.com/zizmorcore/zizmor/releases/download/v%v/zizmor-x86_64-unknown-linux-gnu.tar.gz|--version|github:zizmorcore/zizmor||d38ea7058985610f989e1798dba346962dbec479858d14306e1f2202116563ad
 # A pin, not `releases/latest`: new rules arrive as a reviewed bump instead of
 # changing what an unrelated PR's lint reports.
 hadolint|2.15.1|raw|https://github.com/hadolint/hadolint/releases/download/v%v/hadolint-linux-x86_64|--version|github:hadolint/hadolint||c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507
