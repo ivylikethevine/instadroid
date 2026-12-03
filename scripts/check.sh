@@ -14,7 +14,7 @@
 #   audit      pip-audit over both hashed locks (needs the network)                    (audit)
 #   osv        osv-scanner over every lockfile (needs the network)                     (scorecard.yml)
 #   shell      shellcheck, shfmt                                                        (Quick lint)
-#   docs       markdownlint, prettier, lychee --offline, typos, docs-drift              (Quick lint)
+#   docs       markdownlint, prettier, lychee --offline, typos, docs-drift, plan-scan   (Quick lint)
 #   workflows  actionlint, lint-workflows, zizmor                                      (Quick lint)
 #   docker     hadolint (advisory), compose (`docker compose config` + bundle)         (docker)
 # Each name on the right of a group is a subcommand too. The image build, smoke test and Trivy scan
@@ -32,7 +32,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root" || exit 2
 
 tools_dir="${CHECK_TOOLS_DIR:-$root/local/ci-tools}"
-roster_tools=(actionlint shellcheck hadolint lychee zizmor)
+roster_tools=(actionlint shellcheck hadolint lychee zizmor rg)
 all_groups=(python test audit osv shell docs workflows docker)
 
 usage() {
@@ -296,6 +296,24 @@ check_docs_drift() {
   run docs-drift python .github/scripts/docs_drift.py
 }
 
+# The committed plans (docs/plans/) and agent rules (.claude/rules/), for a developer's paths, addresses
+# and names: both are public once merged. Locally the scan reads the developer's own lists. A hosted
+# runner has none, and the login the scan blocks there is a word a plan about CI spells, so an allow
+# file excuses it. With no gitleaks binary on PATH the scan leaves secrets to ci.yml's gitleaks step.
+check_plan_scan() {
+  need plan-scan rg jq || return
+  pin_note rg
+  local data
+  if [ "${CI:-}" = true ]; then
+    data="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/plan-scan"
+    mkdir -p "$data"
+    printf 'runner\n' >"$data/allow"
+    run plan-scan env PLAN_SCAN_DIR="$data" .claude/plan-scan
+  else
+    run plan-scan .claude/plan-scan
+  fi
+}
+
 check_actionlint() {
   need actionlint actionlint shellcheck || return
   pin_note actionlint
@@ -382,6 +400,7 @@ for sub in "${selected[@]}"; do
     check_lychee
     check_typos
     check_docs_drift
+    check_plan_scan
     ;;
   workflows)
     check_actionlint
