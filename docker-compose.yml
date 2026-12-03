@@ -49,6 +49,8 @@ services:
     image: erstt/redroid:13.0.0_ndk_ChromeOS@sha256:26884891bc012a9e26e803b187a1f01c4d4ef3ddfef68afbbb3a508683b5dfa0
     container_name: ig-redroid
     privileged: true
+    security_opt: # off whatever the daemon's default, which `privileged` doesn't lift: redroid has only run without it
+      - no-new-privileges=false
     restart: unless-stopped # back after a host reboot; `docker compose stop`/`down` keeps it down
     logging: *logging
     depends_on:

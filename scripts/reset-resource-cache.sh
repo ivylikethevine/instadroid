@@ -12,6 +12,8 @@
 # Usage: ./scripts/reset-resource-cache.sh [--no-restart]
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=system-docker.sh
+. scripts/system-docker.sh
 
 CACHE_DIR="local/data/android/resource-cache"
 BACKUP_DIR="${CACHE_DIR}.corrupt-bak-$(date +%Y%m%d%H%M%S)"
@@ -29,7 +31,7 @@ mv "$CACHE_DIR"/* "$BACKUP_DIR"/
 echo "moved $(ls -A "$BACKUP_DIR" | wc -l) stale cache file(s) to $BACKUP_DIR"
 
 if [ "${1:-}" = "--no-restart" ]; then
-  echo "not restarting (--no-restart); run 'docker compose up -d' when ready."
+  echo "not restarting (--no-restart); run '$docker_cmd compose up -d' when ready."
 else
   echo "starting the compose stack..."
   docker compose up -d

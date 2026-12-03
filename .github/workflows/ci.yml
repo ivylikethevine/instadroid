@@ -140,10 +140,11 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       # From tools.txt (sha256-verified): lychee, zizmor, actionlint and the pinned shellcheck it runs over
-      # `run:` blocks. .shellcheckrc lets shellcheck follow `source` lines.
+      # `run:` blocks, and the rg .claude/plan-scan needs. .shellcheckrc lets shellcheck follow `source`
+      # lines.
       - uses: ./.github/actions/setup-tools
         with:
-          tools: shellcheck actionlint zizmor lychee
+          tools: shellcheck actionlint zizmor lychee rg
       # check.sh runs `npm ci` in .github: markdownlint-cli2 and prettier, with their whole dependency
       # tree, from .github/package-lock.json. Both read .markdownlint.yaml and .prettierrc.yaml.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -159,8 +160,9 @@ jobs:
       - run: ./.github/scripts/pip-install-locked.sh requirements-dev.txt typos shfmt-py
       # check.sh runs every check whatever the earlier ones did, and under CI a missing tool fails it.
       # docs: lychee (lychee.toml) on relative links and #fragments only, so a flaky external site can't
-      # fail a pull request; link-check.yml checks external links after merge and weekly. lint-workflows:
-      # yq and jq are on the runner.
+      # fail a pull request; link-check.yml checks external links after merge and weekly; its plan-scan
+      # reads the committed plans and agent rules for a developer's paths, addresses and names.
+      # lint-workflows: yq and jq are on the runner.
       - if: ${{ !cancelled() }}
         run: scripts/check.sh shell docs actionlint lint-workflows
       - if: ${{ !cancelled() }}

@@ -165,7 +165,8 @@ until v1.0: every added pin is upkeep.
 - markdownlint, prettier, a relative-link and fragment check (lychee, offline) and typos, plus
   `.github/scripts/docs_drift.py`: `.env.example` names every setting the app and compose read,
   every long doc's `## Contents` matches its headings, and no page on the site links into a path the
-  site leaves out;
+  site leaves out; and `.claude/plan-scan`, which reads the committed plans and agent rules for a
+  developer's paths, addresses and names;
 - a build and smoke test of the image, and `docker compose config` on the compose file and on the
   release's deploy bundle, with hadolint and a Trivy scan of
   the image as **advisory** steps: a finding is a warning and a step summary (Trivy's also goes to

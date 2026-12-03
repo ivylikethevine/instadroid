@@ -61,7 +61,7 @@ printf '%s\n' "${compose/"$build_block"/"$pull_block"}" >"$dir/docker-compose.ym
 
 cp .env.example "$dir/.env.example"
 cp scripts/init-data.sh scripts/guard-android-data.sh scripts/preflight.sh scripts/diagnose.sh \
-  scripts/snapshot-android-data.sh scripts/reset-resource-cache.sh "$dir/scripts/"
+  scripts/snapshot-android-data.sh scripts/reset-resource-cache.sh scripts/system-docker.sh "$dir/scripts/"
 cp app/instadroid/crash_signatures.tsv "$dir/app/instadroid/"
 
 mkdir -p "$out"

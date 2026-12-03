@@ -9,6 +9,8 @@
 # half-restored app; `docker compose exec app python scraper.py unlock` releases it. Each step's output
 # goes to local/login-check/<step>.log, and the summary to local/login-check/summary.log.
 set -euo pipefail
+# shellcheck source=../system-docker.sh
+. scripts/system-docker.sh
 
 out=local/login-check
 mkdir -p "$out"

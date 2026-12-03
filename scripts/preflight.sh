@@ -5,7 +5,8 @@
 #
 #   scripts/preflight.sh
 #
-# The checks: a supported CPU architecture; Docker and compose v2, not rootless; exactly one binder
+# The checks: a supported CPU architecture; Docker and compose v2, not rootless (where `docker` is, the
+# system's daemon is checked through sudo, scripts/system-docker.sh); exactly one binder
 # driver (a built-in one and the out-of-tree binder_linux together panicked a host,
 # docs/INCIDENTS.md); memory, CPUs and disk for the limits in .env; the ADB and feed ports free;
 # `.env` in place with real credentials; the /data volume's Android version matching the configured
@@ -21,6 +22,8 @@ fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
+# shellcheck source=system-docker.sh
+. scripts/system-docker.sh
 
 failures=0
 ok() { echo "OK    $*"; }
@@ -64,6 +67,9 @@ elif ! security="$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null)
   fail "the Docker daemon isn't reachable (is it running, and is this user allowed to use it?)"
 else
   ok "Docker daemon reachable"
+  if [ "$docker_cmd" != docker ]; then
+    ok "docker reaches a rootless daemon here: the system's is used instead, as $docker_cmd"
+  fi
   case "$security" in
   *rootless*) fail "Docker runs rootless: redroid needs a privileged container with the host's binder" ;;
   *) ok "Docker isn't rootless (privileged containers possible)" ;;
@@ -203,4 +209,4 @@ if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed: fix those before starting redroid."
   exit 1
 fi
-echo "No failures: start with docker compose pull, then docker compose up -d."
+echo "No failures: start with $docker_cmd compose pull, then $docker_cmd compose up -d."

@@ -19,9 +19,11 @@ fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
+# shellcheck source=system-docker.sh
+. scripts/system-docker.sh
 
 if [ "$(docker inspect -f '{{.State.Running}}' ig-redroid 2>/dev/null || true)" = "true" ]; then
-  echo "redroid is running; stop it first: docker compose stop redroid app" >&2
+  echo "redroid is running; stop it first: $docker_cmd compose stop redroid app" >&2
   exit 1
 fi
 if [ ! -d local/data/android ]; then
