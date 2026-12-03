@@ -135,6 +135,30 @@ def test_read_host_state_asks_docker_and_proc(monkeypatch: pytest.MonkeyPatch) -
     assert state.host_available_mib > 0
 
 
+@pytest.mark.parametrize(
+    ("security", "docker"),
+    [
+        ('["name=seccomp,profile=builtin","name=cgroupns"]', new_profile.DOCKER),
+        ('["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]', new_profile.SUDO_DOCKER),
+        ("", new_profile.DOCKER),  # no docker, or a daemon that doesn't answer
+    ],
+    ids=["rooted", "rootless", "unreachable"],
+)
+def test_host_state_reaches_the_system_daemon_through_sudo_only_past_a_rootless_one(
+    security: str, docker: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[list[str]] = []
+
+    def output(cmd: Sequence[str]) -> str:
+        asked.append(list(cmd))
+        return security if "info" in cmd else "false"
+
+    monkeypatch.setattr(new_profile, "_output", output)
+    assert new_profile.read_host_state().docker == docker
+    assert asked[0][:2] == ["docker", "info"]
+    assert asked[1] == [*docker, "inspect", "-f", "{{.State.Running}}", "ig-redroid"]
+
+
 def test_output_is_empty_when_the_command_cannot_run() -> None:
     assert new_profile._output(["/nonexistent/instadroid-test-binary"]) == ""
     assert new_profile._output(["sh", "-c", "echo hello"]) == "hello"

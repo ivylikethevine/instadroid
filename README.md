@@ -144,6 +144,10 @@ harm the host: two binder drivers on one kernel (the kernel panic in
 [docs/INCIDENTS.md](docs/INCIDENTS.md)), no binder at all, rootless Docker, too little memory for
 `REDROID_MEM_LIMIT`, a port already taken, or a `/data` volume from another Android version.
 
+On a host whose `docker` reaches a rootless daemon, the stack runs under the system's: type
+`sudo docker compose` wherever a command here says `docker compose`. The host scripts do it
+themselves there (`scripts/system-docker.sh`), and use no sudo anywhere else.
+
 On its first connect after each app start (a restart of redroid alone doesn't count; run
 `docker compose exec app python scraper.py tune` then, or restart the app) the app waits for Android to finish booting and
 tunes the device: animations, sync and location off, the screen never sleeping, the timezone from `TZ` in

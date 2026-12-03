@@ -335,6 +335,10 @@ def test_baseline_runs_the_working_tree_against_a_scratch_database() -> None:
     assert cmd[:7] == ["docker", "compose", "--project-directory", "/repo", "run", "--rm", "--no-deps"]
     assert cmd[cmd.index("-v") + 1] == "/repo/app:/app:ro"
     assert "IG_PROFILE=" in cmd and cmd[-4:] == ["app", "python", "scraper.py", "once"]
+    through_sudo: list[str] = new_profile.compose_run(
+        ["once"], env, root=Path("/repo"), docker=new_profile.SUDO_DOCKER
+    )
+    assert through_sudo == [*new_profile.SUDO_DOCKER, *cmd[1:]]
 
 
 @pytest.mark.parametrize(

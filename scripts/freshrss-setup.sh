@@ -16,12 +16,14 @@ if [[ ! "$user" =~ ^[0-9A-Za-z]{1,38}$ ]]; then
 fi
 
 cd "$(dirname "$0")/.."
+# shellcheck source=system-docker.sh
+. scripts/system-docker.sh
 
 dc() { docker compose --profile freshrss "$@"; }
 frss() { dc exec -T freshrss "$@"; }
 
 if ! dc ps --status running --services | grep -qx app; then
-  echo "the app service is not running; start it first: docker compose up -d" >&2
+  echo "the app service is not running; start it first: $docker_cmd compose up -d" >&2
   exit 1
 fi
 
@@ -34,7 +36,7 @@ for _ in $(seq 60); do
   sleep 1
 done
 if ! frss pgrep httpd >/dev/null; then
-  echo "the freshrss service did not start; see: docker compose logs freshrss" >&2
+  echo "the freshrss service did not start; see: $docker_cmd compose logs freshrss" >&2
   exit 1
 fi
 

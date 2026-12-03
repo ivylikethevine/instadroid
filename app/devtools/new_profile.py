@@ -194,10 +194,18 @@ def baseline_env(
     }
 
 
-def compose_run(args: Sequence[str], env: dict[str, str], root: Path = ROOT) -> list[str]:
+DOCKER: tuple[str, ...] = ("docker",)
+# For a host where `docker` reaches a rootless daemon: the system's, without the variables that point
+# the client at the account's own, whatever sudo keeps.
+SUDO_DOCKER: tuple[str, ...] = ("sudo", "env", "-u", "DOCKER_HOST", "-u", "DOCKER_CONTEXT", "docker")
+
+
+def compose_run(
+    args: Sequence[str], env: dict[str, str], root: Path = ROOT, docker: Sequence[str] = DOCKER
+) -> list[str]:
     """`docker compose run` for the app service with this working tree's app/ mounted over the image's,
     so the profile being developed (and any selector edit) is what runs, without a rebuild."""
-    cmd: list[str] = ["docker", "compose", "--project-directory", str(root), "run", "--rm", "--no-deps"]
+    cmd: list[str] = [*docker, "compose", "--project-directory", str(root), "run", "--rm", "--no-deps"]
     cmd += ["-v", f"{root / 'app'}:/app:ro"]
     key: str
     value: str
@@ -241,6 +249,7 @@ class HostState:
     app_running: bool
     redroid_mem: str  # docker stats MemUsage, "" if unknown
     host_available_mib: int
+    docker: tuple[str, ...] = DOCKER  # the command that reaches the daemon redroid runs under
 
 
 def preflight_problems(state: HostState, memory: bool = True) -> list[str]:
@@ -282,9 +291,18 @@ def _output(cmd: Sequence[str]) -> str:
         return ""
 
 
+def docker_command() -> tuple[str, ...]:
+    """`docker`, or the system's daemon through sudo where `docker` reaches a rootless one, which can't
+    run redroid. A host whose Docker runs as root gets no sudo."""
+    security: str = _output([*DOCKER, "info", "--format", "{{json .SecurityOptions}}"])
+    return SUDO_DOCKER if "name=rootless" in security else DOCKER
+
+
 def read_host_state() -> HostState:
+    docker: tuple[str, ...] = docker_command()
+
     def running(container: str) -> bool:
-        return _output(["docker", "inspect", "-f", "{{.State.Running}}", container]) == "true"
+        return _output([*docker, "inspect", "-f", "{{.State.Running}}", container]) == "true"
 
     redroid: bool = running("ig-redroid")
     meminfo: str
@@ -295,10 +313,11 @@ def read_host_state() -> HostState:
     return HostState(
         redroid_running=redroid,
         app_running=running("ig-app"),
-        redroid_mem=_output(["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", "ig-redroid"])
+        redroid_mem=_output([*docker, "stats", "--no-stream", "--format", "{{.MemUsage}}", "ig-redroid"])
         if redroid
         else "",
         host_available_mib=host_available_mib(meminfo),
+        docker=docker,
     )
 
 
@@ -334,8 +353,9 @@ def baseline(
     below_floor: bool = False,
 ) -> int:
     profile: BaseProfile = covering_profile(build, below_floor)
+    state: HostState = read_host_state()
     problems: list[str]
-    if problems := preflight_problems(read_host_state()):
+    if problems := preflight_problems(state):
         print("Not starting the baseline run:")
         p: str
         for p in problems:
@@ -360,10 +380,10 @@ def baseline(
         (out / sub).mkdir(parents=True, exist_ok=True)
     env: dict[str, str] = baseline_env(build, scrolls, stories, following)
     log_path: Path = out / "baseline.log"
-    if install and _run_logged(compose_run(["install", build], env), log_path):
+    if install and _run_logged(compose_run(["install", build], env, docker=state.docker), log_path):
         print(f"install failed; see {log_path.relative_to(ROOT)}. Is {build} still on APKPure?")
         return 1
-    code: int = _run_logged(compose_run(["once"], env), log_path)
+    code: int = _run_logged(compose_run(["once"], env, docker=state.docker), log_path)
     print(f"\nrun {'failed' if code else 'finished'}; checking what was captured\n")
     check(build, below_floor=below_floor)
     print(
@@ -378,14 +398,15 @@ def restore(yes: bool = False) -> int:
     if build is None:
         print("Not restoring: no default build and none validated")
         return 1
+    state: HostState = read_host_state()
     problems: list[str]
-    if problems := preflight_problems(read_host_state(), memory=False):
+    if problems := preflight_problems(state, memory=False):
         print("Not restoring:", *problems, sep="\n  - ")
         return 1
     if not yes and not _confirm(f"Install Instagram {build} on the device?"):
         return 1
     env: dict[str, str] = {"IG_PROFILE": "", "IG_APK_VERSION": ""}
-    return subprocess.run(compose_run(["install", build], env), cwd=ROOT).returncode
+    return subprocess.run(compose_run(["install", build], env, docker=state.docker), cwd=ROOT).returncode
 
 
 # --- check -----------------------------------------------------------------------------------------
