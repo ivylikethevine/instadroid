@@ -192,9 +192,8 @@ full, as does a dispatch.
 Every job in every workflow starts with `step-security/harden-runner`, which records the runner's
 network egress (and blocks all but an allowlist in the jobs that hold a write token for packages,
 releases or the site: `publish.yml`'s `publish` and `release`, `pages.yml`'s `deploy` and
-`prune-images.yml`, each of which first refuses a runner in GitHub's DNS experiment, where `block`
-never lets the job finish);
-`lint_workflows.sh` fails a job whose first step isn't one of those two. The same script requires a
+`prune-images.yml`);
+`lint_workflows.sh` fails a job whose first step isn't that action. The same script requires a
 `timeout-minutes` on every job, top-level `permissions:`, `persist-credentials: false` on every
 checkout, a success gate on every `workflow_run` job, and a commit SHA with a version comment on
 every third-party action.
