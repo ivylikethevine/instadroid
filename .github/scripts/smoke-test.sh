@@ -12,4 +12,4 @@ for _ in $(seq 1 20); do
   curl -fs localhost:8000/health && break
   sleep 1
 done
-curl -fs localhost:8000/health | grep -q '"ok":true'
+curl -fs localhost:8000/health | grep '"ok":true' >/dev/null

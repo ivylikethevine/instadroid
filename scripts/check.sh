@@ -87,7 +87,7 @@ if [ -n "$install" ]; then
   mkdir -p "$tools_dir"
   for tool in "${roster_tools[@]}"; do
     pin="$(roster_pin "$tool")"
-    if [ -x "$tools_dir/$tool" ] && "$tools_dir/$tool" --version 2>&1 | grep -qF "$pin"; then
+    if [ -x "$tools_dir/$tool" ] && "$tools_dir/$tool" --version 2>&1 | grep -F "$pin" >/dev/null; then
       echo "$tool $pin already in $tools_dir"
       continue
     fi
@@ -143,7 +143,7 @@ pin_note() {
   local pin
   pin="$(roster_pin "$1")"
   [ -n "$pin" ] || return 0
-  "$1" --version 2>&1 | grep -qF "$pin" ||
+  "$1" --version 2>&1 | grep -F "$pin" >/dev/null ||
     echo "${yellow}note:${reset} $1 on PATH isn't tools.txt's $pin; scripts/check.sh --install fetches it"
 }
 
