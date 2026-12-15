@@ -22,7 +22,7 @@ cd "$(dirname "$0")/.."
 dc() { docker compose --profile freshrss "$@"; }
 frss() { dc exec -T freshrss "$@"; }
 
-if ! dc ps --status running --services | grep -qx app; then
+if ! dc ps --status running --services | grep -x app >/dev/null; then
   echo "the app service is not running; start it first: $docker_cmd compose up -d" >&2
   exit 1
 fi
@@ -48,7 +48,7 @@ else
 fi
 
 token=""
-if frss ./cli/list-users.php | grep -qx "$user"; then
+if frss ./cli/list-users.php | grep -x "$user" >/dev/null; then
   echo "user $user already exists; its password and token are unchanged"
 else
   password="${FRESHRSS_PASSWORD:-}"
@@ -61,7 +61,7 @@ else
 fi
 
 # The category's Dynamic OPML URL, with FEED_TOKEN when there is one, shows up in the user's export.
-if frss ./cli/export-opml-for-user.php --user "$user" 2>/dev/null | grep -q 'frss:opmlUrl="[^"]*/opml[?"]'; then
+if frss ./cli/export-opml-for-user.php --user "$user" 2>/dev/null | grep 'frss:opmlUrl="[^"]*/opml[?"]' >/dev/null; then
   echo "user $user already follows an /opml list"
 else
   dc exec -T app python -m feedserver.freshrss | frss sh -c 'cat >/tmp/instadroid.opml'
