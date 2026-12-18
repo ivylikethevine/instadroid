@@ -6,7 +6,7 @@
 #   scripts/check.sh --fast             python + test: the inner loop for a Python change
 #   scripts/check.sh --lint             every static check: python, shell, docs, workflows, docker
 #   scripts/check.sh <subcommand>...    only those; `test -- <pytest args>` passes arguments on to pytest
-#   scripts/check.sh --install [...]    first fetch tools.txt's pinned binaries into local/ci-tools
+#   scripts/check.sh --install [...]    first install the CI tools at the mise lock's versions
 #
 # Subcommands, and the ci.yml job that runs each:
 #   python     ruff (check + format), basedpyright, lint-imports, constricter         (Lint)
@@ -22,17 +22,17 @@
 # Vulnerabilities check scans the same lockfiles after a merge, and this runs it before one.
 #
 # Tools come from the dev venv (local/.venv, activated or not; CONTRIBUTING's development setup),
-# .github/node_modules (`npm ci`, run here when the lock is newer), and PATH, with local/ci-tools
-# first once --install has filled it (CHECK_TOOLS_DIR overrides the directory). Locally a missing
-# tool is reported as SKIP; under CI (CI=true) it fails the run. PIP_AUDIT_ARGS adds arguments to
-# pip-audit, split on whitespace (advisories.yml's Markdown report flags).
+# .github/node_modules (`npm ci`, run here when the lock is newer), mise and PATH. With mise
+# installed, the bin directories of the tools it manages here, the CI tools at
+# .config/mise/mise.lock's versions among them, go first on PATH; --install runs `mise install`.
+# Locally a missing tool is reported as SKIP; under CI (CI=true) it fails the run, and setup-tools
+# has put the lock's tools on PATH. PIP_AUDIT_ARGS adds arguments to pip-audit, split on
+# whitespace (advisories.yml's Markdown report flags).
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root" || exit 2
 
-tools_dir="${CHECK_TOOLS_DIR:-$root/local/ci-tools}"
-roster_tools=(actionlint shellcheck hadolint lychee zizmor rg)
 all_groups=(python test audit osv shell docs workflows docker)
 
 usage() {
@@ -74,31 +74,23 @@ done
 
 # --- tools ---------------------------------------------------------------------------------------
 
-# tools.txt's pin for a roster tool, through the same reader setup-tool uses
-roster_pin() {
-  (
-    # shellcheck source=../.github/actions/setup-tool/lib.sh
-    source .github/actions/setup-tool/lib.sh
-    _ci_tool_row "$1" 2>/dev/null | cut -d'|' -f2
-  )
-}
+has_mise=""
+[ "${CI:-}" != true ] && command -v mise >/dev/null 2>&1 && has_mise=1
 
 if [ -n "$install" ]; then
-  mkdir -p "$tools_dir"
-  for tool in "${roster_tools[@]}"; do
-    pin="$(roster_pin "$tool")"
-    if [ -x "$tools_dir/$tool" ] && "$tools_dir/$tool" --version 2>&1 | grep -F "$pin" >/dev/null; then
-      echo "$tool $pin already in $tools_dir"
-      continue
-    fi
-    echo "installing $tool $pin into $tools_dir"
-    CI_TOOL="$tool" CI_TOOL_BIN_DIR="$tools_dir" .github/actions/setup-tool/install.sh install || exit 1
-  done
+  if ! command -v mise >/dev/null 2>&1; then
+    echo "check.sh: --install needs mise, which installs the CI tools .config/mise/mise.lock pins" >&2
+    exit 1
+  fi
+  mise install || exit 1
   [ "${#selected[@]}" -gt 0 ] || exit 0
 fi
 [ "${#selected[@]}" -gt 0 ] || selected=("${all_groups[@]}")
 
-[ -d "$tools_dir" ] && PATH="$tools_dir:$PATH"
+if [ -n "$has_mise" ]; then
+  mise_bins="$(mise bin-paths 2>/dev/null | paste -sd: -)" || mise_bins=""
+  [ -z "$mise_bins" ] || PATH="$mise_bins:$PATH"
+fi
 if [ -z "${VIRTUAL_ENV:-}" ] && [ -x local/.venv/bin/python ]; then
   PATH="$root/local/.venv/bin:$PATH"
 fi
@@ -133,18 +125,19 @@ need() {
   shift
   for tool in "$@"; do
     command -v "$tool" >/dev/null 2>&1 && continue
-    missing "$name" "$tool not installed" "${install:-; roster tools: scripts/check.sh --install}"
+    missing "$name" "$tool not installed" "${install:-; CI tools: scripts/check.sh --install}"
     return 1
   done
 }
 
-# a roster tool on PATH at another version than tools.txt pins gets a note, not a failure
+# a CI tool on PATH that isn't the binary mise gives for the lock gets a note, not a failure
 pin_note() {
-  local pin
-  pin="$(roster_pin "$1")"
-  [ -n "$pin" ] || return 0
-  "$1" --version 2>&1 | grep -F "$pin" >/dev/null ||
-    echo "${yellow}note:${reset} $1 on PATH isn't tools.txt's $pin; scripts/check.sh --install fetches it"
+  local have want
+  [ -n "$has_mise" ] || return 0
+  have="$(command -v "$1")" || return 0
+  want="$(mise which "$1" 2>/dev/null)" || return 0
+  [ "$have" = "$want" ] ||
+    echo "${yellow}note:${reset} $have isn't the lock's $want; scripts/check.sh --install installs it"
 }
 
 # run <name> <command>... - run one check and record it

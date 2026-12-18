@@ -1,0 +1,16 @@
+# The pinned CI tools, which ../../../.github/actions/setup-tools installs with
+# `mise install --locked`. A request is "latest", and the version is the one
+# ../mise.lock holds: a bump is a new lock the shared-file sync brings, and
+# never a hand edit to either file.
+#
+# Not here, since mise has no package for it: install from apt
+#   apt: mandoc
+
+[tools]
+actionlint = "latest"
+rg = "latest"
+zizmor = "latest"
+shellcheck = "latest"
+hadolint = "latest"
+trivy = "latest"
+lychee = "latest"

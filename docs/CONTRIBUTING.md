@@ -48,7 +48,7 @@ Before sending a change, run what CI runs. `scripts/check.sh` is the one entry p
 `ci.yml`'s jobs calls it with its own group, so the local run and CI can't drift apart.
 
 ```bash
-scripts/check.sh --install   # once: tools.txt's pinned CI tools, into local/ci-tools
+scripts/check.sh --install   # once: the mise lock's CI tools (mise install)
 scripts/check.sh             # every check
 scripts/check.sh --fast      # python + test, the inner loop for a Python change
 scripts/check.sh --lint      # every static check, no tests
@@ -232,10 +232,10 @@ The other workflows:
 - `link-check.yml`: external links in the docs (lychee), after every green CI run on a push to
   `main` and weekly. Advisory: findings go to one tracking issue, so a site that's briefly down can't
   block a merge.
-- `tool-versions.yml`: drift check over every pin (the CI tools in
-  `.github/actions/setup-tool/tools.txt`, `apkeep`, the site theme, the action SHAs, the image digests,
-  and the pip and npm locks' direct dependencies), after every green CI run on a push to `main` and
-  weekly, reported in one tracking issue.
+- `tool-versions.yml`: drift check over every pin (`apkeep`, the site theme, the action SHAs, the
+  image digests, and the pip and npm locks' direct dependencies), after every green CI run on a push
+  to `main` and weekly, reported in one tracking issue. The CI tools of `.config/mise/mise.lock` move
+  with the shared-file sync instead.
 - `scorecard.yml`: OpenSSF Scorecard, after every green CI run on a push to `main`, weekly, and when
   a branch protection rule changes ([OPENSSF-IMPROVEMENTS.md](OPENSSF-IMPROVEMENTS.md)).
 - `new-builds.yml`: weekly, keeps one issue open while APKPure lists an Instagram major version newer

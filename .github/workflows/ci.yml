@@ -139,7 +139,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      # From tools.txt (sha256-verified): lychee, zizmor, actionlint and the pinned shellcheck it runs over
+      # From the mise lock (checksum-verified): lychee, zizmor, actionlint and the pinned shellcheck it runs over
       # `run:` blocks, and the rg .claude/plan-scan needs. .shellcheckrc lets shellcheck follow `source`
       # lines.
       - uses: ./.github/actions/setup-tools
@@ -263,7 +263,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # hadolint and trivy from tools.txt (sha256-verified); hadolint reads .hadolint.yaml.
+      # hadolint and trivy from the mise lock (checksum-verified); hadolint reads .hadolint.yaml.
       - uses: ./.github/actions/setup-tools
         with:
           tools: hadolint trivy

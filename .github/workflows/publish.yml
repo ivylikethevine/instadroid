@@ -225,7 +225,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # The tools.txt pin, sha256-verified; the vulnerability database is downloaded fresh on every scan.
+      # The mise lock's version, checksum-verified; the vulnerability database is downloaded fresh on every scan.
       - uses: ./.github/actions/setup-tools
         with:
           tools: trivy

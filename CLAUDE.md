@@ -25,7 +25,7 @@ From the repository root, with the dev venv set up
 commands CI's blocking jobs run (`scripts/check.sh --help` lists the groups):
 
 ```bash
-scripts/check.sh --install   # once: tools.txt's pinned tools
+scripts/check.sh --install   # once: the mise lock's CI tools (mise install)
 scripts/check.sh             # everything
 scripts/check.sh --fast      # python + test, the inner loop for a Python change
 scripts/check.sh docs        # one group (or one check, e.g. `typos`)
@@ -158,8 +158,8 @@ stops each OOM kill from dumping every process to the kernel log.
 - **Pins.** Every action is pinned to a commit SHA with a version comment. Python dependencies are
   hashed pip-compile locks: edit the `.in` files and regenerate app first
   ([CONTRIBUTING.md](docs/CONTRIBUTING.md#development-setup)). markdownlint-cli2 and prettier are
-  locked in `.github/package-lock.json`. The CI tools are sha256-pinned rows in
-  `.github/actions/setup-tool/tools.txt`; move a pin there, not in a workflow. Images are pinned by digest (the Dockerfile's base, and compose's redroid and FreshRSS).
+  locked in `.github/package-lock.json`. The CI tools are pinned with their checksums in
+  `.config/mise/mise.lock`, which the shared-file sync delivers and bumps; never pin one in a workflow. Images are pinned by digest (the Dockerfile's base, and compose's redroid and FreshRSS).
   `apkeep` is pinned by URL and checksum in `app/Dockerfile`'s `ADD`, which `new-builds.yml` reads,
   so keep that line's shape. Dependabot opens no version-update pull request: `tool-versions.yml`
   drift-checks every pin into one tracking issue, and each bump is a hand edit.
