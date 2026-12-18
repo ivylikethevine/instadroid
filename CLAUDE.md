@@ -159,7 +159,7 @@ stops each OOM kill from dumping every process to the kernel log.
   hashed pip-compile locks: edit the `.in` files and regenerate app first
   ([CONTRIBUTING.md](docs/CONTRIBUTING.md#development-setup)). markdownlint-cli2 and prettier are
   locked in `.github/package-lock.json`. The CI tools are pinned with their checksums in
-  `.config/mise/mise.lock`, which ci-shared's sync delivers and bumps; never pin one in a workflow. Images are pinned by digest (the Dockerfile's base, and compose's redroid and FreshRSS).
+  `.config/mise/mise.lock`, which the shared-file sync delivers and bumps; never pin one in a workflow. Images are pinned by digest (the Dockerfile's base, and compose's redroid and FreshRSS).
   `apkeep` is pinned by URL and checksum in `app/Dockerfile`'s `ADD`, which `new-builds.yml` reads,
   so keep that line's shape. Dependabot opens no version-update pull request: `tool-versions.yml`
   drift-checks every pin into one tracking issue, and each bump is a hand edit.

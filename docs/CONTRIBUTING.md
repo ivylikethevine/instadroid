@@ -235,7 +235,7 @@ The other workflows:
 - `tool-versions.yml`: drift check over every pin (`apkeep`, the site theme, the action SHAs, the
   image digests, and the pip and npm locks' direct dependencies), after every green CI run on a push
   to `main` and weekly, reported in one tracking issue. The CI tools of `.config/mise/mise.lock` move
-  with ci-shared's sync instead.
+  with the shared-file sync instead.
 - `scorecard.yml`: OpenSSF Scorecard, after every green CI run on a push to `main`, weekly, and when
   a branch protection rule changes ([OPENSSF-IMPROVEMENTS.md](OPENSSF-IMPROVEMENTS.md)).
 - `new-builds.yml`: weekly, keeps one issue open while APKPure lists an Instagram major version newer
