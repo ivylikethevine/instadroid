@@ -3,11 +3,12 @@
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated
 from xml.etree.ElementTree import Element, SubElement, register_namespace, tostring
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from feedgen.entry import FeedEntry
 from feedgen.feed import FeedGenerator
 from shared.captions import profile_url
@@ -33,10 +34,6 @@ INSTAGRAM_HOME: str = "https://www.instagram.com/"
 # literally "frss": the importer matches the qualified name.
 FRSS_NS: str = "https://freshrss.org/opml"
 register_namespace("frss", FRSS_NS)
-# Seconds, sent with /opml's 503. FreshRSS stops fetching a URL that answered 503 (on a public
-# hostname, every URL on that host and port) for the Retry-After it was given, and for 25 minutes by
-# default when it was given none.
-NOT_READY_RETRY_AFTER: str = "60"
 
 
 def _kinds(kind: str | None) -> tuple[str, ...]:
@@ -78,7 +75,7 @@ def _atom(feed_url: str, title: str, entries: list[Entry], etag: str) -> Respons
         if e.published:
             fe.published(e.published)
         if e.image:
-            render.thumbnail(fe, e.image)
+            render.thumbnail(fe, e.image, e.image_size)
         fe.content(e.html, type="html")
     return Response(fg.atom_str(pretty=True), media_type="application/atom+xml", headers={"ETag": etag})
 
@@ -96,7 +93,7 @@ def _json_item(e: Entry) -> dict[str, JSON]:
     if e.image:
         item["image"] = render.media_url(e.image)
     if e.author:
-        author: dict[str, JSON] = {"name": e.author, "url": e.author_url}
+        author: dict[str, JSON] = {"name": e.author, "url": profile_url(e.author)}
         if e.avatar:
             author["avatar"] = render.media_url(e.avatar)
         item["authors"] = [author]
@@ -122,52 +119,63 @@ def _respond(fmt: str, feed_url: str, title: str, home: str, entries: list[Entry
     return _atom(feed_url, title, entries, etag)
 
 
-def _posts_feed(
-    request: Request,
-    fmt: str,
-    user: str | None,
-    group: str | None,
-    kind: str | None,
-    since: str | None,
-    q: str | None,
-    limit: int,
-) -> Response:
-    members: tuple[str, ...] | None = groups.members(groups.load(), group) if group else None
-    where: queries.PostFilter = queries.PostFilter(user, _kinds(kind), _since(since), q or None, members)
-    scope: tuple[str, ...] | None = (user,) if user else members
+_KIND_HELP: str = "Comma-separated: photo, carousel, reel (or video), post."
+_SINCE_HELP: str = "Posts from this ISO date or time on; without an offset, in the TZ setting's zone."
+_Q_HELP: str = "Posts whose caption contains this text (case-insensitive for ASCII)."
+_GROUP_HELP: str = "The accounts of one group in GROUPS_FILE; 404 for a group it doesn't name."
+
+
+@dataclass(frozen=True)
+class PostParams:
+    """The posts feeds' query parameters, which FastAPI reads into this for each request."""
+
+    user: str | None = None
+    group: Annotated[str | None, Query(description=_GROUP_HELP)] = None
+    kind: Annotated[str | None, Query(description=_KIND_HELP)] = None
+    since: Annotated[str | None, Query(description=_SINCE_HELP)] = None
+    q: Annotated[str | None, Query(description=_Q_HELP)] = None
+    limit: int = 200
+
+
+def _posts_feed(request: Request, fmt: str, p: PostParams) -> Response:
+    members: tuple[str, ...] | None = groups.members(groups.load(), p.group) if p.group else None
+    users: tuple[str, ...] | None = members
+    if p.user:  # one account, within the group when both are given
+        users = (p.user,) if members is None or p.user in members else ()
+    where: queries.PostFilter = queries.PostFilter(users, _kinds(p.kind), _since(p.since), p.q or None)
     con: sqlite3.Connection
     etag: str
     not_modified: Response | None
     with queries.connection() as con:
         # Open failure alerts go first in the aggregate feed, where a reader is already looking.
-        alerts: list[sqlite3.Row] = [] if scope is not None else queries.open_alerts(con)
+        alerts: list[sqlite3.Row] = [] if users is not None else queries.open_alerts(con)
         etag, not_modified = render.cached(
             request,
             fmt,
-            user,
-            group,
+            p.user,
+            p.group,
             members,
             where.kinds,
             where.since,
             where.q,
-            limit,
-            *queries.feed_signal(con, scope, alerts),
+            p.limit,
+            *queries.feed_signal(con, users, alerts),
         )
         if not_modified:
             return not_modified
-        entries: list[Entry] = alert_entries(alerts) + post_entries(con, queries.posts(con, where, limit))
+        entries: list[Entry] = alert_entries(alerts) + post_entries(con, queries.posts(con, where, p.limit))
     feed_url: str = render.feed_url(
         settings.PUBLIC_URL,
         f"/instagram.{fmt}",
         token=False,
-        user=user,
-        group=group,
-        kind=kind,
-        since=since,
-        q=q,
+        user=p.user,
+        group=p.group,
+        kind=p.kind,
+        since=p.since,
+        q=p.q,
     )
-    title: str = f"Instagram — {user or group}" if user or group else "Instagram — Following"
-    home: str = profile_url(user) if user else INSTAGRAM_HOME
+    title: str = f"Instagram — {p.user or p.group}" if p.user or p.group else "Instagram — Following"
+    home: str = profile_url(p.user) if p.user else INSTAGRAM_HOME
     return _respond(fmt, feed_url, title, home, entries, etag)
 
 
@@ -184,12 +192,6 @@ def _stories_feed(request: Request, fmt: str, limit: int) -> Response:
     return _respond(fmt, feed_url, "Instagram — Stories", INSTAGRAM_HOME, entries, etag)
 
 
-_KIND_HELP: str = "Comma-separated: photo, carousel, reel (or video), post."
-_SINCE_HELP: str = "Posts from this ISO date or time on; without an offset, in the TZ setting's zone."
-_Q_HELP: str = "Posts whose caption contains this text (case-insensitive for ASCII)."
-_GROUP_HELP: str = "The accounts of one group in GROUPS_FILE; 404 for a group it doesn't name."
-
-
 # responses= for each feed route, written out on each: FastAPI types that parameter as
 # dict[int | str, dict[str, Any]], which only a literal in place matches without an Any of our own.
 @router.get(
@@ -198,18 +200,10 @@ _GROUP_HELP: str = "The accounts of one group in GROUPS_FILE; 404 for a group it
     responses={200: {"content": {"application/atom+xml": {}}, "description": "An Atom feed."}, 304: {}},
     summary="Posts feed",
 )
-def feed(
-    request: Request,
-    user: str | None = None,
-    group: Annotated[str | None, Query(description=_GROUP_HELP)] = None,
-    kind: Annotated[str | None, Query(description=_KIND_HELP)] = None,
-    since: Annotated[str | None, Query(description=_SINCE_HELP)] = None,
-    q: Annotated[str | None, Query(description=_Q_HELP)] = None,
-    limit: int = 200,
-) -> Response:
+def feed(request: Request, p: Annotated[PostParams, Depends()]) -> Response:
     """Stored posts as Atom, newest first. `user` narrows it to one account and `group` to one group's,
     and `kind`, `since` and `q` narrow it further; `limit` is capped at 500."""
-    return _posts_feed(request, "xml", user, group, kind, since, q, limit)
+    return _posts_feed(request, "xml", p)
 
 
 @router.get(
@@ -221,17 +215,9 @@ def feed(
     },
     summary="Posts feed, as JSON Feed",
 )
-def json_feed(
-    request: Request,
-    user: str | None = None,
-    group: Annotated[str | None, Query(description=_GROUP_HELP)] = None,
-    kind: Annotated[str | None, Query(description=_KIND_HELP)] = None,
-    since: Annotated[str | None, Query(description=_SINCE_HELP)] = None,
-    q: Annotated[str | None, Query(description=_Q_HELP)] = None,
-    limit: int = 200,
-) -> Response:
+def json_feed(request: Request, p: Annotated[PostParams, Depends()]) -> Response:
     """/instagram.xml's entries, with the same parameters, as JSON Feed 1.1."""
-    return _posts_feed(request, "json", user, group, kind, since, q, limit)
+    return _posts_feed(request, "json", p)
 
 
 @router.get(
@@ -295,7 +281,7 @@ def category_outline(
     return category
 
 
-def _instagram_category(base: str, aggregate: bool, accounts: list[str], ungrouped: bool) -> Element:
+def instagram_category(base: str, aggregate: bool, accounts: list[str], ungrouped: bool) -> Element:
     """The "Instagram" category: the aggregate feed when asked, the stories feed, and `accounts`."""
     category: Element = category_outline(base, ungrouped=ungrouped, aggregate=aggregate)
     if aggregate:
@@ -315,6 +301,12 @@ def _add_accounts(category: Element, base: str, accounts: list[str]) -> None:
         category.append(feed_outline(u, render.feed_url(base, "/instagram.xml", user=u), profile_url(u)))
 
 
+def _group_category(base: str, name: str, accounts: list[str]) -> Element:
+    category: Element = category_outline(base, name, group=name)
+    _add_accounts(category, base, accounts)
+    return category
+
+
 def _categories(
     base: str,
     configured: groups.Groups,
@@ -325,28 +317,32 @@ def _categories(
 ) -> list[Element]:
     """The categories of one /opml answer. Without groups, one "Instagram" category of everything. With
     them, a category per group that lists an account (each account under its first group), then
-    "Instagram" with the rest; `group` or `ungrouped` asks for just one of those, the list each
-    category names as its Dynamic OPML URL."""
+    "Instagram" with the rest; `group` (one the file names) or `ungrouped` asks for just one of those,
+    the list each category names as its Dynamic OPML URL."""
     first: dict[str, str] = configured.first_group()
     if group is not None:
-        groups.members(configured, group)  # 404 for a group the file doesn't name
-        category: Element = category_outline(base, group, group=group)
-        _add_accounts(category, base, [u for u in usernames if first.get(u) == group])
-        return [category]
+        return [_group_category(base, group, [u for u in usernames if first.get(u) == group])]
     rest: list[str] = [u for u in usernames if u not in first]
-    if not configured.members and not ungrouped:
-        return [_instagram_category(base, aggregate, rest, ungrouped=False)]
-    if ungrouped:
-        return [_instagram_category(base, aggregate, rest, ungrouped=True)]
+    if ungrouped or not configured.members:
+        return [instagram_category(base, aggregate, rest, ungrouped=ungrouped)]
     out: list[Element] = []
     name: str
     for name in configured.members:
         accounts: list[str] = [u for u in usernames if first.get(u) == name]
         if accounts:
-            category = category_outline(base, name, group=name)
-            _add_accounts(category, base, accounts)
-            out.append(category)
-    return [*out, _instagram_category(base, aggregate, rest, ungrouped=True)]
+            out.append(_group_category(base, name, accounts))
+    return [*out, instagram_category(base, aggregate, rest, ungrouped=True)]
+
+
+def opml_document(categories: list[Element], *, created: bool = True) -> bytes:
+    """An OPML file of `categories`, its head dated now when `created`."""
+    root: Element = Element("opml", version="2.0")
+    head: Element = SubElement(root, "head")
+    SubElement(head, "title").text = "Instadroid"
+    if created:
+        SubElement(head, "dateCreated").text = datetime.now(UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    SubElement(root, "body").extend(categories)
+    return b'<?xml version="1.0" encoding="UTF-8"?>\n' + tostring(root, encoding="unicode").encode()
 
 
 @router.get(
@@ -387,11 +383,12 @@ def opml(
             raise HTTPException(
                 503,
                 "the scraper hasn't created the database yet; try again after its first run",
-                headers={"Retry-After": NOT_READY_RETRY_AFTER},
+                headers={"Retry-After": settings.RETRY_AFTER},
             )
         usernames = queries.usernames(con)
+    if group is not None:
+        groups.members(configured, group)  # 404 for a group the file doesn't name
     base: str = render.feed_base(request)
-    categories: list[Element] = _categories(base, configured, usernames, aggregate, group, ungrouped)
     etag: str
     not_modified: Response | None
     etag, not_modified = render.cached(
@@ -407,16 +404,7 @@ def opml(
     )
     if not_modified:
         return not_modified
-
-    root: Element = Element("opml", version="2.0")
-    head: Element = SubElement(root, "head")
-    SubElement(head, "title").text = "Instadroid"
-    SubElement(head, "dateCreated").text = datetime.now(UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
-    SubElement(root, "body").extend(categories)
-
-    xml_bytes: bytes = (
-        b'<?xml version="1.0" encoding="UTF-8"?>\n' + tostring(root, encoding="unicode").encode()
-    )
+    xml_bytes: bytes = opml_document(_categories(base, configured, usernames, aggregate, group, ungrouped))
     # The filename is for "save, then import the file": FreshRSS guesses a file's type from its name,
     # so a browser's default name for this path ("opml", no extension) still imports, but a renamed
     # download does too as long as it keeps the extension.

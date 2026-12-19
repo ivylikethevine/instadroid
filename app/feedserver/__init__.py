@@ -40,7 +40,7 @@ from . import auth, browse, control, feeds, settings, status, subscribe
 # uvicorn configures its loggers before importing this module, so a filter added here sticks.
 logging.getLogger("uvicorn.access").addFilter(auth.SkipHealthcheck())
 
-if not settings.FEED_TOKEN and settings.FEED_HOST not in ("127.0.0.1", "localhost", "::1"):
+if not settings.FEED_TOKEN and settings.FEED_HOST not in settings.LOOPBACK_HOSTS:
     logging.getLogger("uvicorn.error").warning(
         "FEED_HOST=%s without FEED_TOKEN: every feed and media file is readable by anyone who can reach it",
         settings.FEED_HOST,
@@ -72,7 +72,7 @@ app: FastAPI = FastAPI(
 )
 settings.MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/media", StaticFiles(directory=settings.MEDIA_DIR), name="media")
-app.middleware("http")(auth.require_token)
+app.add_middleware(auth.RequireToken)
 app.include_router(feeds.router)
 app.include_router(browse.router)
 app.include_router(status.router)

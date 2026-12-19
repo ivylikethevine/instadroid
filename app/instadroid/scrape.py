@@ -6,14 +6,15 @@ import urllib.request
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import Enum, auto
 from pathlib import Path
 from typing import Literal, TypedDict
 
 from lxml import etree
 from shared import env, sqlrows
-from shared.timestamps import next_allowed, parse_iso, window_starts
+from shared.runs import day_starts
+from shared.timestamps import next_allowed, parse_iso
 
 from . import (
     alerts,
@@ -77,13 +78,7 @@ def budget_wait_seconds(con: sqlite3.Connection, now: datetime | None = None) ->
     if config.MAX_RUNS_PER_DAY <= 0:
         return 0.0
     at: datetime = now or datetime.now(UTC)
-    rows: list[sqlite3.Row] = sqlrows.fetch_all(
-        con.execute(
-            "SELECT started_at FROM runs WHERE started_at >= ? ORDER BY id",
-            ((at - timedelta(days=1)).isoformat(),),
-        )
-    )
-    starts: list[datetime] = window_starts((sqlrows.cell(r, 0) for r in rows), at)
+    starts: list[datetime] = day_starts(con, at)
     if len(starts) < config.MAX_RUNS_PER_DAY:
         return 0.0
     return max(0.0, (next_allowed(starts, config.MAX_RUNS_PER_DAY) - at).total_seconds()) + 1

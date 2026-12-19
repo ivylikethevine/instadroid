@@ -17,10 +17,6 @@ container/process topology. A finished item is deleted; git history has it.
 
 ## Where it stands
 
-As of 2026-11-20, branch `dev`.
-
-- 10 items are open: 1 ready to start, 5 waiting on a device run, a real dump, a real rename, an
-  arm64 host or the owner's call, and 4 large ones for later.
 - Account groups, story OCR and the login backup are in the tree, with tests; story OCR's memory was
   measured in the image (`docs/OPERATIONS.md`). The login backup and restore held a session on the
   same install ([RUNS.md](RUNS.md#2026-11-20)); not run: a restore onto a fresh `/data`, and CI.
@@ -29,7 +25,8 @@ As of 2026-11-20, branch `dev`.
 ## Order of work
 
 - 3, the one ready to start.
-- 14 on the next device run; 7 and 13 once a real dump or a real rename allows.
+- 14 on the next device run; 7 and 13 once a real dump or a real rename allows; 4 at the owner's
+  word.
 - 8, 9, 10 and 12 when one is taken up; 11 once an arm64 host is at hand.
 
 ## Now
@@ -58,6 +55,14 @@ updated is replaced in place with a newer validated one (README.md's "First-time
 text of a real `update` or `restricted` debug dump, and promote that dump to a fixture, the first
 time one turns up.
 
+### 14. Restore the login onto a fresh `/data` (M)
+
+`scraper.py login-restore` kept the session on the same install ([RUNS.md](RUNS.md#2026-11-20)), but
+the case it exists for is a fresh `/data` volume or a reset `/data/system`
+([OPERATIONS.md](OPERATIONS.md#storage-and-retention)), where Android's keystore and device id are
+new and Instagram may ask for a new login. One run: back up, start redroid on a new volume path,
+install the same build, restore, then `scraper.py login`. Waits on a device run.
+
 ### 11. arm64 host support (L)
 
 On an arm64 host, official `redroid/redroid` images run Instagram's arm64 code natively — no NDK
@@ -74,14 +79,6 @@ seen on a device yet, and a wrong merge joins two accounts' histories for good. 
 way: an account none of whose stored posts are still in the feed, which only a visit to its profile
 would catch.
 
-### 14. Restore the login onto a fresh `/data` (M)
-
-`scraper.py login-restore` kept the session on the same install ([RUNS.md](RUNS.md#2026-11-20)), but
-the case it exists for is a fresh `/data` volume or a reset `/data/system`
-([OPERATIONS.md](OPERATIONS.md#storage-and-retention)), where Android's keystore and device id are
-new and Instagram may ask for a new login. One run: back up, start redroid on a new volume path,
-install the same build, restore, then `scraper.py login`. Waits on a device run.
-
 ## Later
 
 ### 8. Reach the real Following feed without the switcher (L)
@@ -93,10 +90,9 @@ manifest and code name, `instagram://mainfeed` and `instagram://peoplefeed` open
 `https://www.instagram.com/?variant=following`, and each lands on Home;
 `instagram://feed_favorites_list`, `instagram://self_following` and `instagram://pandroid_mainfeed`
 don't resolve from outside the app (`scripts/scratch/try_deeplinks.py` repeats the check). What's
-left is an explicit activity or fragment intent, unconfirmed to exist. (A followed-accounts
-allowlist now filters the fallback's suggested posts after the fact — see README.md's
-"Followed-accounts allowlist" — but reaching the real feed directly would still be cheaper than the
-extra Following-list navigation that costs.)
+left is an explicit activity or fragment intent, unconfirmed to exist. The followed-accounts
+allowlist (README.md's "Followed-accounts allowlist") filters the fallback's suggested posts after
+the fact; reaching the real feed directly would save the Following-list navigation that costs.
 
 ### 9. Commit a real run's tape (L)
 

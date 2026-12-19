@@ -19,10 +19,6 @@ from fastapi import HTTPException
 
 from . import settings
 
-# Seconds, with the 503 a broken file answers: what /opml's not-ready answer sends too, so FreshRSS keeps
-# a Dynamic OPML category as it was rather than muting its feeds.
-RETRY_AFTER: str = "60"
-
 type Toml = str | int | float | bool | datetime | date | time | list[Toml] | dict[str, Toml]
 # tomllib.loads seen as returning TOML values, not Any: those are all it builds.
 _decode: Callable[[str], dict[str, Toml]] = tomllib.loads
@@ -104,7 +100,7 @@ def load() -> Groups:
         return read(settings.GROUPS_FILE)
     except GroupsError as e:
         raise HTTPException(
-            503, f"GROUPS_FILE {settings.GROUPS_FILE}: {e}", {"Retry-After": RETRY_AFTER}
+            503, f"GROUPS_FILE {settings.GROUPS_FILE}: {e}", {"Retry-After": settings.RETRY_AFTER}
         ) from None
 
 

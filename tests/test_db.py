@@ -378,6 +378,23 @@ def test_migration_drops_the_redundant_media_post_index(con: sqlite3.Connection)
     assert not sql_column(con.execute("SELECT name FROM sqlite_master WHERE name='media_post'"))
 
 
+@pytest.mark.parametrize(
+    ("where", "index"),
+    [("", "posts_sort_at"), (" WHERE username IN (?)", "posts_username_sort_at")],
+    ids=["every-account", "one-account"],
+)
+def test_the_feed_sort_reads_an_index_instead_of_sorting(
+    con: sqlite3.Connection, where: str, index: str
+) -> None:
+    # The feed server's posts query (feedserver/queries.py, SORT_AT), newest first.
+    sql: str = f"SELECT * FROM posts{where} ORDER BY COALESCE(posted_at, scraped_at) DESC LIMIT 5"
+    plan: str = " | ".join(
+        sqlrows.must_str(r, "detail")
+        for r in sqlrows.fetch_all(con.execute(f"EXPLAIN QUERY PLAN {sql}", ("alice",) if where else ()))
+    )
+    assert index in plan and "TEMP B-TREE" not in plan, plan
+
+
 def test_rehash_migration_skips_a_row_without_an_id(con: sqlite3.Connection) -> None:
     """A corrupt legacy row without an id is skipped, not crashed on, and the migration still finishes."""
     con.execute(

@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Query
 from fastapi.responses import HTMLResponse
-from shared.pagestyle import PAGE_STYLE
+from shared.pagestyle import PAGE_STYLE, page, table
 from shared.timestamps import parse_iso
 
 from . import queries, render
@@ -39,22 +39,19 @@ def _search_form(user: str | None, q: str | None) -> str:
     )
 
 
-def _accounts_table(accounts: list[sqlite3.Row]) -> str:
-    """Each account with its post count and latest post, linked to its timeline."""
+def accounts_table(accounts: list[sqlite3.Row], *, link: bool = True) -> str:
+    """Each account (queries.user_counts) with its post count and latest post, linked to its timeline
+    unless `link` is False."""
     rows: list[str] = []
     u: sqlite3.Row
     for u in accounts:
         username: str = string(u, "username")
+        name: str = f'<a href="{_link(user=username)}">{escape(username)}</a>' if link else escape(username)
         latest: datetime | None = parse_iso(text(u, "latest"))
         rows.append(
-            f'<tr><td><a href="{_link(user=username)}">{escape(username)}</a></td>'
-            f"<td>{string(u, 'n')}</td><td>{render.local(latest) if latest else '—'}</td></tr>"
+            f"<tr><td>{name}</td><td>{string(u, 'n')}</td><td>{render.local(latest) if latest else '—'}</td></tr>"
         )
-    return (
-        "<table><tr><th>Account</th><th>Posts</th><th>Latest</th></tr>"
-        + ("".join(rows) or '<tr><td colspan="3">none</td></tr>')
-        + "</table>"
-    )
+    return table(["Account", "Posts", "Latest"], "".join(rows))
 
 
 def _article(entry: Entry) -> str:
@@ -63,16 +60,11 @@ def _article(entry: Entry) -> str:
 
 
 def _page(heading: str, body: str) -> HTMLResponse:
-    return HTMLResponse(
-        f"""<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>{escape(heading)}</title><style>{_STYLE}</style></head>
-<body><p><a href="/browse">All accounts</a> · <a href="/status">Status</a> ·
-<a href="/subscribe">Subscribe a reader</a></p>
-<h1>{escape(heading)}</h1>
-{body}
-</body></html>"""
+    nav: str = (
+        '<a href="/browse">All accounts</a> · <a href="/status">Status</a> ·\n'
+        '<a href="/subscribe">Subscribe a reader</a>'
     )
+    return HTMLResponse(page(heading, _STYLE, body, nav=nav))
 
 
 @router.get("/browse", response_class=HTMLResponse, summary="Browse and search stored posts")
@@ -96,7 +88,7 @@ def browse(
     con: sqlite3.Connection
     if not user and not (q or "").strip():
         with queries.connection() as con:
-            return _page("Browse", _search_form(None, None) + _accounts_table(queries.user_counts(con)))
+            return _page("Browse", _search_form(None, None) + accounts_table(queries.user_counts(con)))
     size: int = queries.limit(limit)
     cursor: tuple[str, str] | None = (before, before_id) if before and before_id else None
     with queries.connection() as con:

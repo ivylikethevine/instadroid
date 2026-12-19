@@ -9,13 +9,11 @@ from urllib.parse import SplitResult, urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
-from shared.pagestyle import PAGE_STYLE
+from shared.pagestyle import PAGE_STYLE, page
 
 from . import groups, queries, render, settings
 
 router: APIRouter = APIRouter()
-
-LOOPBACK_HOSTS: tuple[str, ...] = ("127.0.0.1", "::1", "localhost")
 
 _STYLE: str = (
     PAGE_STYLE
@@ -49,13 +47,13 @@ def _warnings(base: str, ready: bool) -> str:
             '<p class="warn">The scraper has not created its database yet: the list of account feeds'
             " answers 503 until its first start.</p>"
         )
-    if urlsplit(base).hostname in LOOPBACK_HOSTS:
+    if urlsplit(base).hostname in settings.LOOPBACK_HOSTS:
         html += (
             '<p class="warn">These URLs name this host\'s loopback address, so only a reader on this host'
             " that shares its network (the compose <code>freshrss</code> service) can fetch them. For a"
             " reader anywhere else, open this page at the address that reader will use"
         )
-        if settings.FEED_HOST in LOOPBACK_HOSTS:
+        if settings.FEED_HOST in settings.LOOPBACK_HOSTS:
             html += (
                 "; the server listens on loopback only, so set <code>FEED_HOST=0.0.0.0</code> and a"
                 " <code>FEED_TOKEN</code> first"
@@ -123,13 +121,7 @@ def subscribe(request: Request) -> HTMLResponse:
         if entry
         else ""
     )
-    return HTMLResponse(
-        f"""<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>Subscribe</title><style>{_STYLE}</style></head>
-<body><p><a href="/browse">All accounts</a> · <a href="/status">Status</a></p>
-<h1>Subscribe a reader</h1>
-{_warnings(base, ready)}
+    body: str = f"""{_warnings(base, ready)}
 <p>Pick one of the two: subscribed to both, every post shows up twice.</p>
 <h2>Everything in one feed</h2>
 <p>Add this as a feed. In FreshRSS: <em>Subscription management</em>, <em>Add a feed or category</em>,
@@ -145,6 +137,6 @@ It holds the stories feed too.</p>
 <p>Or <a href="{download}" download="instadroid.opml">download the list</a> and import the file.
 FreshRSS keeps following a list it imported; another reader needs a new import when accounts change.</p>
 {_groups(base)}
-{allow}
-</body></html>"""
-    )
+{allow}"""
+    nav: str = '<a href="/browse">All accounts</a> · <a href="/status">Status</a>'
+    return HTMLResponse(page("Subscribe", _STYLE, body, nav=nav, heading="Subscribe a reader"))

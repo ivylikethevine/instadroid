@@ -141,6 +141,13 @@ def db_init() -> sqlite3.Connection:
     con.execute("CREATE INDEX IF NOT EXISTS posts_hash ON posts(hash)")
     con.execute("CREATE INDEX IF NOT EXISTS posts_alt_hash ON posts(alt_hash)")
     con.execute("CREATE INDEX IF NOT EXISTS posts_username_posted_at ON posts(username, posted_at)")
+    # The feed server's sort key (feedserver/queries.py's SORT_AT, spelled the same so SQLite matches
+    # it): every feed and /browse page reads posts newest first, across accounts or within one.
+    con.execute("CREATE INDEX IF NOT EXISTS posts_sort_at ON posts(COALESCE(posted_at, scraped_at), id)")
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS posts_username_sort_at"
+        " ON posts(username, COALESCE(posted_at, scraped_at), id)"
+    )
     con.execute(
         # idx is 1-based: the cover image stays in posts.media_file as today, this only holds
         # additional carousel slides, so no data migration is needed for any existing post.
@@ -964,5 +971,6 @@ def insert_row(con: sqlite3.Connection, table: str, row: StoredPost | RunRow, re
     """INSERT one {column: value} row. Table and column names come from code, never from input."""
     verb: str = "INSERT OR REPLACE" if replace else "INSERT"
     con.execute(
-        f"{verb} INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values())
+        f"{verb} INTO {table} ({', '.join(row)}) VALUES ({sqlrows.placeholders(len(row))})",
+        tuple(row.values()),
     )

@@ -2,6 +2,7 @@
 
 import shutil
 import sqlite3
+import time
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from html import escape
@@ -13,15 +14,21 @@ from pydantic import BaseModel
 from shared import control as files
 from shared.disk import tree_size
 from shared.errors import short_error
-from shared.pagestyle import PAGE_STYLE
-from shared.runs import run_result, run_seconds
+from shared.pagestyle import PAGE_STYLE, page, table
+from shared.runs import day_starts, run_result, run_seconds
 from shared.sqlrows import cell_int, has_column, opt_int, opt_str
-from shared.timestamps import next_allowed, parse_iso, window_starts
+from shared.timestamps import next_allowed, parse_iso
 
 from . import control, queries, render, settings
+from .browse import accounts_table
 from .queries import string, text
 
 router: APIRouter = APIRouter()
+
+# The status page reloads itself every minute, and measuring the media folder stats every stored file:
+# a measurement is reused for this long.
+MEDIA_SIZE_TTL_SECONDS: float = 300
+_media_size_cache: tuple[Path, float, tuple[int, int]] | None = None
 
 
 class Health(BaseModel):
@@ -92,7 +99,7 @@ def _link_failures(run: sqlite3.Row) -> str:
     """ "sheet/clipboard" failure counts for a run, or "—" for a row from before these columns."""
     if not has_column(run, "link_sheet_failures"):
         return "—"
-    return f"{cell_int(run, 'link_sheet_failures') or 0} sheet / {cell_int(run, 'link_clipboard_failures') or 0} clipboard"
+    return f"{_run_count(run, 'link_sheet_failures')} sheet / {_run_count(run, 'link_clipboard_failures')} clipboard"
 
 
 def _run_count(run: sqlite3.Row, col: str) -> str:
@@ -130,12 +137,12 @@ def _next_run(state: control.ControlState, now: datetime) -> str:
     return f"{render.local(at)} (in {_in(at - now)})"
 
 
-def _budget(starts: list[str], now: datetime) -> str:
-    """The runs MAX_RUNS_PER_DAY still allows in the 24h window, and when the next is allowed at 0."""
+def _budget(started: list[datetime]) -> str:
+    """The runs MAX_RUNS_PER_DAY still allows in the 24h window (day_starts), and when the next is
+    allowed at 0."""
     limit: int = settings.MAX_RUNS_PER_DAY
     if limit <= 0:
         return "no daily run limit (MAX_RUNS_PER_DAY=0)"
-    started: list[datetime] = window_starts(starts, now)
     left: int = max(limit - len(started), 0)
     line: str = f"{left} of {limit} left in the last 24h"
     if not left:
@@ -157,11 +164,21 @@ def _mib(size: float) -> str:
     return f"{size / 2**30:.1f} GiB" if size >= 2**30 else f"{size / 2**20:.0f} MiB"
 
 
+def _media_size() -> tuple[int, int]:
+    """tree_size of MEDIA_DIR, measured again once MEDIA_SIZE_TTL_SECONDS have passed."""
+    global _media_size_cache
+    now: float = time.monotonic()
+    cache: tuple[Path, float, tuple[int, int]] | None = _media_size_cache
+    if cache is None or cache[0] != settings.MEDIA_DIR or now - cache[1] > MEDIA_SIZE_TTL_SECONDS:
+        cache = _media_size_cache = (settings.MEDIA_DIR, now, tree_size(settings.MEDIA_DIR))
+    return cache[2]
+
+
 def _disk() -> str:
     """Media and database sizes, and the free space where the database lives."""
     media: int
     files_n: int
-    media, files_n = tree_size(settings.MEDIA_DIR)
+    media, files_n = _media_size()
     db: Path = Path(settings.DB_PATH)
     database: int = 0
     suffix: str
@@ -211,12 +228,13 @@ def _latest_html(
     else:
         status_word: str
         status_class: str
-        warning: str | None = opt_str(latest, "warning")
-        error: str | None = text(latest, "error")
+        severity: str
+        detail: str
+        severity, detail = run_result(latest)
         new_posts: int | None = cell_int(latest, "new_posts")
-        if error or health_label:
-            status_word, status_class = ("ERROR" if error else health_label), "bad"
-        elif warning:
+        if severity == "err" or health_label:
+            status_word, status_class = ("ERROR" if severity == "err" else health_label), "bad"
+        elif severity == "warn":
             status_word, status_class = "WARN", "warn"
         else:
             status_word, status_class = "OK", "good"
@@ -224,9 +242,9 @@ def _latest_html(
         <p><span class="badge {status_class}">{status_word}</span>
            finished {escape(string(latest, "finished_at"))} ({_duration(latest)}),
            {new_posts if new_posts is not None else 0} new post(s)</p>
-        {f'<p class="err">{escape(short_error(error))}</p>' if error else ""}
+        {f'<p class="err">{escape(detail)}</p>' if severity == "err" else ""}
         {f'<p class="err">{escape(health_reason)}</p>' if health_reason else ""}
-        {f'<p class="warn">{escape(warning)}</p>' if warning and not error else ""}
+        {f'<p class="warn">{escape(detail)}</p>' if severity == "warn" else ""}
         """
     html += "".join(
         f'<p class="err">Alert since {escape(string(a, "raised_at")[:16])}: {escape(string(a, "message"))}</p>'
@@ -272,12 +290,11 @@ def _run_row(run: sqlite3.Row) -> str:
 
 
 def _runs_table(runs: list[sqlite3.Row]) -> str:
-    rows: str = "".join(_run_row(r) for r in runs)
-    return (
-        "<table><tr><th>Started</th><th>Duration</th><th>New</th><th>New stories</th><th>Filtered</th>"
-        "<th>Link fails</th><th>Instagram</th><th>Peak mem</th><th>Result</th></tr>"
-        f"{rows or '<tr><td colspan="9">none</td></tr>'}</table>"
-    )
+    headers: list[str] = [
+        *("Started", "Duration", "New", "New stories", "Filtered"),
+        *("Link fails", "Instagram", "Peak mem", "Result"),
+    ]
+    return table(headers, "".join(_run_row(r) for r in runs))
 
 
 _STYLE: str = (
@@ -292,29 +309,25 @@ _STYLE: str = (
 """
 )
 
+# A reload every minute, and the control buttons' fetch.
+_STATUS_HEAD: str = """<meta http-equiv="refresh" content="60">
+<script>
+async function control(method, path) {
+  const r = await fetch(path + location.search, { method, credentials: "same-origin" });
+  if (r.ok) { location.reload(); return; }
+  const body = await r.text();
+  let detail = body;
+  try { detail = JSON.parse(body).detail || body; } catch (e) {}
+  alert(r.status + ": " + (detail || r.statusText));
+}
+</script>"""
+
 
 def _status_html(
     device_line: str, latest_html: str, schedule_html: str, runs_table: str, totals_html: str
 ) -> str:
     """The page around its already-rendered sections."""
-    return f"""<!doctype html>
-<html><head><meta charset="utf-8"><meta http-equiv="refresh" content="60">
-<title>Instadroid status</title>
-<style>{_STYLE}</style>
-<script>
-async function control(method, path) {{
-  const r = await fetch(path + location.search, {{ method, credentials: "same-origin" }});
-  if (r.ok) {{ location.reload(); return; }}
-  const body = await r.text();
-  let detail = body;
-  try {{ detail = JSON.parse(body).detail || body; }} catch (e) {{}}
-  alert(r.status + ": " + (detail || r.statusText));
-}}
-</script></head>
-<body>
-<p><a href="/browse">All accounts</a> · <a href="/subscribe">Subscribe a reader</a></p>
-<h1>Instadroid status</h1>
-<p>{device_line}</p>
+    body: str = f"""<p>{device_line}</p>
 <h2>Last scrape</h2>
 {latest_html}
 <h2>Schedule and storage</h2>
@@ -322,8 +335,9 @@ async function control(method, path) {{
 <h2>Recent runs</h2>
 {runs_table}
 <h2>Totals</h2>
-{totals_html}
-</body></html>"""
+{totals_html}"""
+    nav: str = '<a href="/browse">All accounts</a> · <a href="/subscribe">Subscribe a reader</a>'
+    return page("Instadroid status", _STYLE, body, nav=nav, head=_STATUS_HEAD)
 
 
 @router.get("/status", response_class=HTMLResponse, summary="Status page")
@@ -335,32 +349,26 @@ def status_page() -> HTMLResponse:
     now: datetime = datetime.now(UTC)
     with queries.connection() as con:
         users: list[sqlite3.Row] = queries.user_counts(con)
-        stories_count: int = queries.stories_stats(con)[0]
+        stories_count: int = queries.story_count(con)
         runs: list[sqlite3.Row] = queries.recent_runs(con)
         device: sqlite3.Row | None = queries.latest_device(con)
         alerts: list[sqlite3.Row] = queries.open_alerts(con)
         health_label, health_reason = scraper_health(con, now)  # same verdict /health gives the healthcheck
-        starts: list[str] = queries.starts_since(con, (now - timedelta(days=1)).isoformat())
+        starts: list[datetime] = day_starts(con, now)
         following: tuple[int, str | None, int] = queries.following_state(con)
     total: int = sum(cell_int(u, "n") or 0 for u in users)
     state: control.ControlState = control.current_state()
     latest_html: str = _latest_html(runs[0] if runs else None, alerts, health_label, health_reason, state)
     schedule_html: str = (
         f"<p>Next run: {escape(_next_run(state, now))}<br>"
-        f"Runs: {escape(_budget(starts, now))}<br>"
+        f"Runs: {escape(_budget(starts))}<br>"
         f"Allowlist: {escape(_allowlist(*following))}<br>"
         f"Disk: {escape(_disk())}</p>"
-    )
-    users_rows: str = "".join(
-        f"<tr><td>{escape(string(u, 'username'))}</td><td>{string(u, 'n')}</td>"
-        f"<td>{escape(text(u, 'latest') or '—')}</td></tr>"
-        for u in users
     )
     totals_html: str = (
         f"<p>{total} post(s) stored across {len(users)} account(s), "
         f"{stories_count} stor{'y' if stories_count == 1 else 'ies'} stored</p>\n"
-        "<table><tr><th>Account</th><th>Posts</th><th>Latest</th></tr>"
-        f"{users_rows or '<tr><td colspan="3">none</td></tr>'}</table>"
+        + accounts_table(users, link=False)
     )
     return HTMLResponse(
         _status_html(_device_line(device), latest_html, schedule_html, _runs_table(runs), totals_html)
