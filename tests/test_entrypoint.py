@@ -55,14 +55,14 @@ def test_one_process_ending_stops_the_other_and_passes_its_status(tmp_path: Path
     bin_dir.mkdir()
     ready: Path = tmp_path / "ready"
     stopped: Path = tmp_path / "stopped"
-    # The feed server ends with status 3 once the scraper has its TERM trap in place.
-    (bin_dir / "uvicorn").write_text(
-        "#!/usr/bin/env bash\n"
-        f'for _ in $(seq 200); do [[ -e "{ready}" ]] && exit 3; sleep 0.05; done\n'
-        "exit 9\n"
-    )
+    # The feed server (`python -m feedserver`) ends with status 3 once the scraper (`python -u
+    # scraper.py`) has its TERM trap in place.
     (bin_dir / "python").write_text(
         "#!/usr/bin/env bash\n"
+        'if [ "$*" = "-m feedserver" ]; then\n'
+        f'  for _ in $(seq 200); do [[ -e "{ready}" ]] && exit 3; sleep 0.05; done\n'
+        "  exit 9\n"
+        "fi\n"
         f"trap 'echo stopped >\"{stopped}\"; exit 0' TERM\n"
         f'touch "{ready}"\n'
         "for _ in $(seq 200); do sleep 0.05; done\n"

@@ -1,4 +1,4 @@
-"""Serves the scraped posts as Atom feeds for FreshRSS. Runs as its own process (`uvicorn feedserver:app`)
+"""Serves the scraped posts as Atom feeds for FreshRSS. Runs as its own process (`python -m feedserver`)
 and imports nothing from the scraper: the database is the only thing the two share.
 
 /instagram.xml            -> everything

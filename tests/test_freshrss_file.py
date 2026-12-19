@@ -1,10 +1,12 @@
-"""`python -m feedserver.freshrss`: the file whose import makes FreshRSS follow /opml."""
+"""`python -m feedserver.freshrss`: the file whose import makes FreshRSS follow /opml; and `python -m
+feedserver`, the server itself."""
 
 import runpy
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+import uvicorn
 
 from tests.feedclient import make_app
 
@@ -35,6 +37,22 @@ def test_category_file_follows_opml_and_holds_the_stories_feed(
     feeds: list[ET.Element] = category.findall("outline")
     assert [f.get("xmlUrl") for f in feeds] == ["http://feed.test/stories.xml?token=s3cret%20%26%20more"]
     assert feeds[0].get("type") == "rss"
+
+
+def test_python_m_feedserver_serves_on_the_configured_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FEED_HOST", "0.0.0.0")
+    monkeypatch.setenv("FEED_PORT", "9000")
+    make_app(tmp_path, monkeypatch)
+    calls: list[tuple[str, str, int]] = []
+
+    def fake_run(app: str, host: str, port: int) -> None:
+        calls.append((app, host, port))
+
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    runpy.run_module("feedserver", run_name="__main__")
+    assert calls == [("feedserver:app", "0.0.0.0", 9000)]
 
 
 @pytest.mark.parametrize(

@@ -17,7 +17,8 @@
 # Usage: ./scripts/diagnose.sh [device-serial]   (defaults to the first `adb devices` entry)
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
-S="${1:-$(adb devices | awk 'NR==2 {print $1}')}"
+devices="$(adb devices 2>&1)"
+S="${1:-$(awk 'NR==2 {print $1}' <<<"$devices")}"
 
 OUT_DIR="local/data/debug"
 mkdir -p "$OUT_DIR"
@@ -37,7 +38,7 @@ fi
 
 echo
 echo "== adb device state =="
-adb devices
+printf '%s\n' "$devices"
 
 if ! adb -s "$S" shell true >/dev/null 2>&1; then
   echo "adb can't reach $S (still booting, or a binder/servicemanager-level crash before adb comes" \
@@ -49,21 +50,36 @@ echo
 echo "== adb logcat -d (saved in full to $LOGCAT_FILE) =="
 adb -s "$S" logcat -d >"$LOGCAT_FILE" 2>&1
 
-# The signature -> fix table the scraper's failure logcats use too: literal text, a tab, the fix.
-found=0
-while IFS=$'\t' read -r pattern fix; do
-  case "$pattern" in '' | '#'*) continue ;; esac
-  matches="$(grep -cF -- "$pattern" "$LOGCAT_FILE" || true)"
-  if [ "${matches:-0}" -gt 0 ]; then
-    found=1
-    echo
-    echo "-- ${matches}x \"${pattern}\" --"
-    grep -F -- "$pattern" "$LOGCAT_FILE" | tail -n 5
-    echo "   fix: ${fix}"
-  fi
-done <app/instadroid/crash_signatures.tsv
-
-if [ "$found" -eq 0 ]; then
+# The signature -> fix table the scraper's failure logcats use too: literal text, a tab, the fix. One pass
+# over the log counts each signature and keeps its last 5 lines; awk exits 1 when none matched.
+if ! awk -F'\t' '
+  NR == FNR {
+    if ($1 == "" || $1 ~ /^#/) next
+    n++
+    pattern[n] = $1
+    fix[n] = substr($0, length($1) + 2)
+    next
+  }
+  {
+    for (i = 1; i <= n; i++) {
+      if (index($0, pattern[i])) {
+        seen[i]++
+        last[i, seen[i] % 5] = $0
+      }
+    }
+  }
+  END {
+    for (i = 1; i <= n; i++) {
+      if (!seen[i]) continue
+      found = 1
+      printf "\n-- %dx \"%s\" --\n", seen[i], pattern[i]
+      first = seen[i] > 5 ? seen[i] - 4 : 1
+      for (j = first; j <= seen[i]; j++) print last[i, j % 5]
+      printf "   fix: %s\n", fix[i]
+    }
+    exit !found
+  }
+' app/instadroid/crash_signatures.tsv "$LOGCAT_FILE"; then
   echo
   echo "none of the known crash-loop patterns matched; inspect $LOGCAT_FILE directly."
 fi

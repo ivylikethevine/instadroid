@@ -17,12 +17,10 @@ if [ "${1:-}" = "--keep" ]; then
   keep="${2:?--keep needs a number}"
 fi
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$root"
 # shellcheck source=system-docker.sh
-. scripts/system-docker.sh
+. "$(dirname "$0")/system-docker.sh"
 
-if [ "$(docker inspect -f '{{.State.Running}}' ig-redroid 2>/dev/null || true)" = "true" ]; then
+if service_running redroid; then
   echo "redroid is running; stop it first: $docker_cmd compose stop redroid app" >&2
   exit 1
 fi
@@ -35,19 +33,16 @@ name="android-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
 echo "writing local/data/backups/$name (this can take a few minutes)"
 parts=(android)
 [ ! -e local/data/android.image ] || parts+=(android.image)
-# local/data is root-owned (the init service creates it), so backups/ is made in the container too.
+# local/data is root-owned (the init service creates it), so backups/ is made in the container too, and
+# with --keep the snapshots past the newest $keep are removed in the same container.
 # shellcheck disable=SC2016 # expanded by the container's sh, from its arguments
-docker compose run --rm --no-deps --user 0:0 --entrypoint sh -v "$root/local/data:/data" init \
-  -c 'n="$1"; shift; mkdir -p /data/backups && exec tar -czf "/data/backups/$n" -C /data "$@"' \
-  sh "$name" "${parts[@]}"
+docker compose run --rm --no-deps --user 0:0 --entrypoint sh -v "$root/local/data:/data" init -c '
+  n="$1" keep="$2"
+  shift 2
+  mkdir -p /data/backups && tar -czf "/data/backups/$n" -C /data "$@" || exit
+  [ "$keep" -gt 0 ] || exit 0
+  ls -1t /data/backups/android-*.tar.gz | tail -n +"$((keep + 1))" | while read -r old; do
+    echo "removing old snapshot local/data/backups/${old##*/}"
+    rm -f "$old"
+  done' sh "$name" "$keep" "${parts[@]}"
 ls -lh "local/data/backups/$name"
-
-if [ "$keep" -gt 0 ]; then
-  # Newest first; everything past the first $keep is removed.
-  mapfile -t old < <(ls -1t local/data/backups/android-*.tar.gz | tail -n +"$((keep + 1))")
-  if [ "${#old[@]}" -gt 0 ]; then
-    printf 'removing old snapshot %s\n' "${old[@]}"
-    docker compose run --rm --no-deps --user 0:0 --entrypoint rm -v "$root/local/data:/data" init \
-      -f "${old[@]/#local\/data//data}"
-  fi
-fi

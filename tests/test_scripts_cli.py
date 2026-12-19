@@ -125,6 +125,8 @@ def test_read_host_state_asks_docker_and_proc(monkeypatch: pytest.MonkeyPatch) -
     answers: dict[str, str] = {"ig-redroid": "true", "ig-app": "false"}
 
     def output(cmd: Sequence[str]) -> str:
+        if cmd[0] == "bash":  # scripts/system-docker.sh --print
+            return "docker\n"
         if cmd[1] == "inspect":
             return answers[cmd[-1]]
         return "1.2GiB / 3GiB"
@@ -135,27 +137,30 @@ def test_read_host_state_asks_docker_and_proc(monkeypatch: pytest.MonkeyPatch) -
     assert state.host_available_mib > 0
 
 
+SUDO_DOCKER: tuple[str, ...] = ("sudo", "env", "-u", "DOCKER_HOST", "-u", "DOCKER_CONTEXT", "docker")
+
+
 @pytest.mark.parametrize(
-    ("security", "docker"),
+    ("printed", "docker"),
     [
-        ('["name=seccomp,profile=builtin","name=cgroupns"]', new_profile.DOCKER),
-        ('["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]', new_profile.SUDO_DOCKER),
-        ("", new_profile.DOCKER),  # no docker, or a daemon that doesn't answer
+        ("docker\n", new_profile.DOCKER),
+        ("\n".join(SUDO_DOCKER) + "\n", SUDO_DOCKER),
+        ("", new_profile.DOCKER),  # bash or the script couldn't run
     ],
-    ids=["rooted", "rootless", "unreachable"],
+    ids=["rooted", "rootless", "unrun"],
 )
-def test_host_state_reaches_the_system_daemon_through_sudo_only_past_a_rootless_one(
-    security: str, docker: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+def test_host_state_reaches_the_daemon_system_docker_sh_names(
+    printed: str, docker: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     asked: list[list[str]] = []
 
     def output(cmd: Sequence[str]) -> str:
         asked.append(list(cmd))
-        return security if "info" in cmd else "false"
+        return printed if cmd[0] == "bash" else "false"
 
     monkeypatch.setattr(new_profile, "_output", output)
     assert new_profile.read_host_state().docker == docker
-    assert asked[0][:2] == ["docker", "info"]
+    assert asked[0] == ["bash", str(new_profile.SYSTEM_DOCKER), "--print"]
     assert asked[1] == [*docker, "inspect", "-f", "{{.State.Running}}", "ig-redroid"]
 
 

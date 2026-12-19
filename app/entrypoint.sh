@@ -28,7 +28,7 @@ stop_jobs() {
 }
 
 main() {
-  uvicorn feedserver:app --host "${FEED_HOST:-127.0.0.1}" --port "${FEED_PORT:-8000}" &
+  python -m feedserver &
   python -u scraper.py &
 
   trap stop_jobs TERM INT

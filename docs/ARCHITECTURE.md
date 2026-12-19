@@ -41,7 +41,7 @@ app/                 the app image's build context
   scraper.py         the scraper's command line (scraper.py once, login, install, ...)
   instadroid/        the scraper (the package docstring lists its modules)
   igprofiles/        per-Instagram-version profiles (docs/PROFILES.md)
-  feedserver/        the feed server, served as uvicorn feedserver:app
+  feedserver/        the feed server, started as python -m feedserver
   shared/            the leaf both sides import: settings, control files, secrets from files, typed SQLite rows
   devtools/          dev commands, not in the image: new-profile, promote-dump, check-new-builds, resource-id-report, export-openapi, leak-scan
 tests/               the test suite

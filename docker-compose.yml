@@ -143,6 +143,12 @@ services:
     volumes:
       - ./local/data/freshrss/data:/var/www/FreshRSS/data
       - ./local/data/freshrss/extensions:/var/www/FreshRSS/extensions
+    # Up once the web server runs, which the image's entrypoint starts after preparing the data directory
+    # (scripts/freshrss-setup.sh waits for it).
+    healthcheck:
+      test: ["CMD", "pgrep", "httpd"]
+      interval: 5s
+      start_period: 60s
     mem_limit: 512m
 
 # Goes with the app service's commented `secrets:` above.

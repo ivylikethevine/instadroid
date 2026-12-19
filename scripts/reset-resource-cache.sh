@@ -11,9 +11,8 @@
 #
 # Usage: ./scripts/reset-resource-cache.sh [--no-restart]
 set -euo pipefail
-cd "$(dirname "$0")/.."
 # shellcheck source=system-docker.sh
-. scripts/system-docker.sh
+. "$(dirname "$0")/system-docker.sh"
 
 CACHE_DIR="local/data/android/resource-cache"
 BACKUP_DIR="${CACHE_DIR}.corrupt-bak-$(date +%Y%m%d%H%M%S)"

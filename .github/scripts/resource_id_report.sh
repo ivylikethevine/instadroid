@@ -11,9 +11,10 @@
 # so the issue is opened either way. Needs aapt2, on PATH or in $ANDROID_HOME/build-tools.
 set -euo pipefail
 
-apkeep="${1:?usage: $0 <apkeep> <versions-file> <issue-body>}"
-versions="${2:?usage: $0 <apkeep> <versions-file> <issue-body>}"
-body="${3:?usage: $0 <apkeep> <versions-file> <issue-body>}"
+usage="usage: $0 <apkeep> <versions-file> <issue-body>"
+apkeep="${1:?$usage}"
+versions="${2:?$usage}"
+body="${3:?$usage}"
 package=com.instagram.android
 tmp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 

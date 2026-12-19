@@ -73,7 +73,7 @@ fail_under = 100
 # basedpyright: pyright's strict mode plus reportAny/reportExplicitAny, so no value typed Any anywhere, not even
 # one flowing in from the standard library (sqlite3.Row items, json.loads). Strict everywhere, tests included. The libraries that
 # ship no type information (uiautomator2, adbutils, feedgen) get local stubs in typings/. basedpyright always
-# skips dot-directories, so scripts/check.sh names .github/scripts/*.py on a second run instead.
+# skips dot-directories, so scripts/check.sh names .github/scripts/*.py on the command line beside these.
 include = ["app", "tests"]
 extraPaths = ["app"]
 stubPath = "typings"

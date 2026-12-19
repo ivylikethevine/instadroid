@@ -2,7 +2,7 @@
 """Docs that drift from the files they describe, read straight from the repository with the standard
 library alone (the project's Python, 3.14, but none of its dependencies and no app imports):
 
-- env: `.env.example` names every setting the shipped app reads (app/, app/entrypoint.sh) and every
+- env: `.env.example` names every setting the shipped app reads (app/'s Python) and every
   value docker-compose.yml interpolates, commented out or not, and nothing either doesn't read;
 - contents: every Markdown file over CONTENTS_MIN_LINES lines has a `## Contents` block, and a block's
   top-level entries are its `##` headings in order, its nested entries existing deeper headings;
@@ -131,34 +131,23 @@ def _app_settings() -> tuple[set[str], set[str]]:
     for tree in trees:
         for node in ast.walk(tree):
             key = _environ_key(node)
-            if key is None and isinstance(node, ast.Call) and node.args and _called_name(node) in helpers:
+            called: str | None = _called_name(node) if key is None and isinstance(node, ast.Call) else None
+            if isinstance(node, ast.Call) and node.args and called in helpers:
                 key = node.args[0]
-                if (
-                    isinstance(key, ast.Constant)
-                    and isinstance(key.value, str)
-                    and helpers[_called_name(node)]
-                ):
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                if called is not None and helpers.get(called):
                     with_file.add(key.value)
-            if isinstance(key, ast.Constant) and isinstance(key.value, str) and _SETTING.fullmatch(key.value):
-                names.add(key.value)
-    names.update(_captures(_SHELL_VAR, _uncommented((ROOT / "app" / "entrypoint.sh").read_text())))
+                if _SETTING.fullmatch(key.value):
+                    names.add(key.value)
     return names, with_file
-
-
-def _documented() -> set[str]:
-    return set(_captures(_EXAMPLE_LINE, (ROOT / ".env.example").read_text()))
-
-
-def _compose_text() -> str:
-    return _uncommented((ROOT / "docker-compose.yml").read_text())
 
 
 def env_problems() -> list[str]:
     names: set[str]
     with_file: set[str]
     names, with_file = _app_settings()
-    documented: set[str] = _documented()
-    compose: str = _compose_text()
+    documented: set[str] = set(_captures(_EXAMPLE_LINE, (ROOT / ".env.example").read_text()))
+    compose: str = _uncommented((ROOT / "docker-compose.yml").read_text())
     interpolated: set[str] = set(_captures(_SHELL_VAR, compose))
     # Set by docker-compose.yml itself (an `environment:` key), not by the user.
     compose_set: set[str] = set(_captures(_COMPOSE_KEY, compose))

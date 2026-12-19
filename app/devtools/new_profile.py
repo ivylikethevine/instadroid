@@ -182,9 +182,8 @@ def baseline_env(
 
 
 DOCKER: tuple[str, ...] = ("docker",)
-# For a host where `docker` reaches a rootless daemon: the system's, without the variables that point
-# the client at the account's own, whatever sudo keeps.
-SUDO_DOCKER: tuple[str, ...] = ("sudo", "env", "-u", "DOCKER_HOST", "-u", "DOCKER_CONTEXT", "docker")
+# Decides, for the host scripts too, which daemon redroid runs under (docker_command()).
+SYSTEM_DOCKER: Path = ROOT / "scripts" / "system-docker.sh"
 
 
 def compose_run(
@@ -280,9 +279,9 @@ def _output(cmd: Sequence[str]) -> str:
 
 def docker_command() -> tuple[str, ...]:
     """`docker`, or the system's daemon through sudo where `docker` reaches a rootless one, which can't
-    run redroid. A host whose Docker runs as root gets no sudo."""
-    security: str = _output([*DOCKER, "info", "--format", "{{json .SecurityOptions}}"])
-    return SUDO_DOCKER if "name=rootless" in security else DOCKER
+    run redroid, as scripts/system-docker.sh decides it for the host scripts. A host whose Docker runs as
+    root gets no sudo."""
+    return tuple(_output(["bash", str(SYSTEM_DOCKER), "--print"]).split()) or DOCKER
 
 
 def read_host_state() -> HostState:
