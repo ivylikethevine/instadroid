@@ -6,19 +6,17 @@ from pathlib import Path
 
 import pytest
 from instadroid import config, db, device, recording, scrape, uidevice
-from shared import sqlrows
 
 from tests.deviceflows import feed_device, run_caps, u2_connect_returns
 from tests.fakedevice import IG_PKG, LAUNCHER_PKG, FakeDevice, hierarchy, node
 from tests.replaydevice import ReplayDevice, load_tape, same_action
+from tests.support import sql_strs
 
 pytestmark: pytest.MarkDecorator = pytest.mark.usefixtures("fast_offline")
 
 
 def _post_ids(con: sqlite3.Connection) -> list[str]:
-    return [
-        sqlrows.must_str(r, 0) for r in sqlrows.fetch_all(con.execute("SELECT id FROM posts ORDER BY id"))
-    ]
+    return sql_strs(con.execute("SELECT id FROM posts ORDER BY id"))
 
 
 def test_a_recorded_run_replays_to_the_same_posts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

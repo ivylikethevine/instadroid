@@ -1,13 +1,13 @@
 """Shared by the device-flow tests: synthetic screens, a FakeDevice wired up as a Home -> Following feed
-(feed_device). Their fixture, fast_offline, is in conftest.py."""
+(feed_device), and stand-ins for the poll loop's waits and connections. Their fixture, fast_offline, is in
+conftest.py."""
 
+import functools
 import sqlite3
 import time
 from collections.abc import Callable, Iterable
 from contextlib import closing
-from datetime import datetime
-from pathlib import Path
-from typing import NoReturn, TypedDict, Unpack
+from typing import NoReturn
 
 import adbutils
 import pytest
@@ -15,38 +15,27 @@ import uiautomator2 as u2
 from igprofiles.v424.selectors import SELECTORS
 from instadroid import (
     config,
+    control,
     device,
-    diagnostics,
     parsing,
     scrape,
     uidevice,
 )
+from PIL import Image, ImageDraw, ImageOps
 from shared.sqlrows import SqlValue
 
-from tests.fakedevice import FakeDevice, Node, hierarchy, node
+from tests.fakedevice import HEIGHT, WIDTH, FakeDevice, Node, hierarchy, node, screen_image
 from tests.support import fetch_row, row_dict
 
-SAVE_FAILURE_LOGCAT: Callable[[str], Path | None] = (
-    diagnostics.save_failure_logcat
-)  # captured before conftest stubs it out
 CAPTION: str = SELECTORS["caption_class"]  # from v424's own module, whatever profile a test pins
 ACTION_BAR: Node = node("action_bar_container", bounds=(0, 142, 1080, 289))
 FOLLOWING_TITLE: Node = node(
     "action_bar_title", cls="android.widget.TextView", text="Following", bounds=(150, 160, 500, 270)
 )
 TOP_URL: str = "https://www.instagram.com/reel/TOP123/?igsh=abc"
+TOP_PERMALINK: str = "https://www.instagram.com/reel/TOP123/"  # TOP_URL as the scraper stores it
 OTHER_URL: str = "https://www.instagram.com/p/OTHER1/?igsh=xyz"
 PROFILE_TAB: Node = node("profile_tab", desc="Profile", bounds=(864, 2088, 1080, 2214), goto="profile")
-
-
-class RunOptions(TypedDict, total=False):
-    """The subprocess.run() keyword arguments the install and logcat code passes."""
-
-    check: bool
-    capture_output: bool
-    text: bool
-    errors: str
-    timeout: float
 
 
 def story_button(user: str, index: int, seen: bool, x: int, goto: str | None = None) -> Node:
@@ -95,6 +84,51 @@ STORY: str = hierarchy(
 )
 
 
+def story_frame(*, flipped: bool = False, overlay: bool = False) -> Image.Image:
+    """The screenshot alice's story shows on feed_device(), or a variant of it: mirrored (another frame),
+    or with a bar drawn over its lower part, the way a tooltip or reply box can differ between two captures
+    of the same story."""
+    img: Image.Image = screen_image("story_alice")
+    if flipped:
+        img = ImageOps.mirror(img)
+    if overlay:
+        ImageDraw.Draw(img).rectangle((100, HEIGHT - 400, WIDTH - 100, HEIGHT - 300), fill="white")
+    return img
+
+
+def photo_card(
+    caption: str,
+    *,
+    username: str = "someone_nice",
+    header: bool = True,
+    image: bool = True,
+    share: str | None = "share_top",
+    caption_goto: str | None = None,
+) -> list[Node]:
+    """One photo card: its header (unless scrolled off), image (unless it never rendered), share button
+    (tapping it opens `share`; None: does nothing) and caption."""
+    title: str = username.replace("_", " ").title()
+    kids: list[Node] = [
+        node("row_feed_button_share", bounds=(390, 1500, 453, 1621), goto=share),
+        node(cls=CAPTION, text=caption, bounds=(32, 1630, 1080, 1700), goto=caption_goto),
+    ]
+    if image:
+        kids.insert(
+            0,
+            node("row_feed_photo_imageview", desc=f"Photo by {title}, 5 likes", bounds=(0, 437, 1080, 1500)),
+        )
+    if header:
+        kids.insert(
+            0,
+            node(
+                "row_feed_profile_header",
+                desc=f"{username} posted a photo 3 hours ago",
+                bounds=(0, 300, 1080, 437),
+            ),
+        )
+    return kids
+
+
 def feed_cards(slide: int = 1, top_share: str = "share_top", other_share: str = "share_other") -> list[Node]:
     """A header-less Reel (header scrolled off) above a full carousel card."""
     reel_desc: str = "Reel by Someone Nice, Liked by a_friend and others, 6 comments, August 29"
@@ -141,8 +175,21 @@ def following_screen(cards: list[Node] | None = None, sheet: Node | None = None)
     return hierarchy(*kids)
 
 
-def copy_link(clip: str | None = None) -> Node:
-    return node(desc="Copy link", bounds=(0, 2240, 1080, 2330), clip=clip, goto="following")
+def copy_link(clip: str | None = None, goto: str = "following") -> Node:
+    """The share sheet's Copy link: tapping it copies `clip` and lands on `goto`."""
+    return node(desc="Copy link", bounds=(0, 2240, 1080, 2330), clip=clip, goto=goto)
+
+
+def restriction_dialog(ok_goto: str) -> Node:
+    """Instagram's "Try Again Later" dialog; its OK goes to `ok_goto`."""
+    return node(
+        cls="android.widget.FrameLayout",
+        bounds=(80, 900, 1000, 1500),
+        children=[
+            node(cls="android.widget.TextView", text="Try Again Later", bounds=(120, 950, 960, 1020)),
+            node(cls="android.widget.Button", text="OK", bounds=(120, 1350, 960, 1450), goto=ok_goto),
+        ],
+    )
 
 
 OLDER_CARDS: list[Node] = [
@@ -153,32 +200,9 @@ OLDER_CARDS: list[Node] = [
 ]
 
 
-class FeedDeviceOptions(TypedDict, total=False):
-    """The FakeDevice options feed_device() passes through (it sets back, scroll and hswipe itself)."""
-
-    foreign: Iterable[str]
-    launch_screen: str
-    launch_blocked: bool
-    installed: Iterable[str]
-    ig_version: str
-
-
-class FollowingDeviceOptions(FeedDeviceOptions, total=False):
-    """feed_device()'s own arguments plus FeedDeviceOptions, as feed_device_with_following() forwards them."""
-
-    top_share: str
-    other_share: str
-    start: str
-
-
-def feed_device(
-    top_share: str = "share_top",
-    other_share: str = "share_other",
-    *,
-    start: str = "home",
-    **kw: Unpack[FeedDeviceOptions],
-) -> FakeDevice:
-    screens: dict[str, str] = {
+@functools.cache
+def _feed_screens(top_share: str, other_share: str) -> dict[str, str]:
+    return {
         "home": home_screen(),
         "menu": MENU,
         "following": following_screen(feed_cards(1, top_share, other_share)),
@@ -190,6 +214,11 @@ def feed_device(
         "older": following_screen(OLDER_CARDS),
         "story_alice": STORY,
     }
+
+
+def feed_device(
+    top_share: str = "share_top", other_share: str = "share_other", *, start: str = "home"
+) -> FakeDevice:
     back: dict[str, str] = {
         "following": "home",
         "menu": "home",
@@ -200,12 +229,11 @@ def feed_device(
         "share_noclip": "following",
     }
     return FakeDevice(
-        screens,
+        dict(_feed_screens(top_share, other_share)),
         start,
         back=back,
         scroll={"following": "older"},
         hswipe={"following": "following_s2", "following_s2": "following_s3"},
-        **kw,
     )
 
 
@@ -238,14 +266,14 @@ def following_list_screen(usernames: Iterable[str]) -> str:
 
 
 def feed_device_with_following(
-    pages: list[list[str]], main_scroll: dict[str, str] | None = None, **kw: Unpack[FollowingDeviceOptions]
+    pages: list[list[str]], main_scroll: dict[str, str] | None = None, *, start: str = "home"
 ) -> FakeDevice:
     """feed_device() plus a profile -> own-Following-list screen chain, for the followed-accounts
     allowlist. `pages` is a list of username lists, one per Following-list scroll screen; the last
     page has no further scroll entry, simulating "list exhausted." `main_scroll` replaces the main
     feed's own scroll map (default {"following": "older"}) — pass {} to keep a filtering test on
     a single feed screen rather than also scrolling into `older`."""
-    d: FakeDevice = feed_device(**kw)
+    d: FakeDevice = feed_device(start=start)
     if main_scroll is not None:
         d.scroll = dict(main_scroll)
     d.screens["profile"] = profile_screen()
@@ -270,21 +298,26 @@ def top_card_id(d: FakeDevice) -> str:
     return parsing.post_id(top_card(d))
 
 
+def following_top_card_id() -> str:
+    """The id of the first card on feed_device()'s Following screen."""
+    return parsing.post_id(parsing.parse_hierarchy(following_screen())[0])
+
+
 class StopLoop(Exception):
     pass
 
 
-def stop_after_first_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    sleeps: list[float] = []
+def stop_at_first_wait(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The poll loop raises StopLoop at its first wait (control.wait); the list gets that wait's seconds."""
+    waits: list[float] = []
 
-    def sleep(seconds: float) -> NoReturn:
-        sleeps.append(seconds)
+    def wait(con: sqlite3.Connection, seconds: float) -> NoReturn:
+        waits.append(seconds)
         raise StopLoop
 
-    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(control, "wait", wait)
     monkeypatch.setattr(config, "TIME_DISTRIBUTION", "uniform")
-    monkeypatch.setattr(config, "CONTROL_POLL_SECONDS", 10**9)  # one sleep call per wait, not 30s steps
-    return sleeps
+    return waits
 
 
 def sleeps_then(monkeypatch: pytest.MonkeyPatch, calls: int, then: Callable[[], object]) -> list[float]:
@@ -301,18 +334,15 @@ def sleeps_then(monkeypatch: pytest.MonkeyPatch, calls: int, then: Callable[[], 
 
 
 def stop_at_first_run(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """main() skips its startup wait and raises StopLoop as its first run starts; the list gets one
-    entry per run started."""
+    """main() scrapes on startup and raises StopLoop as its first run starts; the list gets one entry per
+    run started."""
     started: list[int] = []
-
-    def no_startup_wait(con: sqlite3.Connection, now: datetime | None = None) -> float:
-        return 0.0
 
     def run_recorded(con: sqlite3.Connection) -> NoReturn:
         started.append(1)
         raise StopLoop
 
-    monkeypatch.setattr(scrape, "_startup_wait_seconds", no_startup_wait)
+    monkeypatch.setattr(config, "SCRAPE_ON_STARTUP", True)
     monkeypatch.setattr(scrape, "run_recorded", run_recorded)
     return started
 
@@ -327,6 +357,13 @@ def scrape_returns(monkeypatch: pytest.MonkeyPatch, stats: scrape.RunStats) -> N
 def connect_returns(monkeypatch: pytest.MonkeyPatch, d: FakeDevice) -> None:
     def connect() -> FakeDevice:
         return d
+
+    monkeypatch.setattr(device, "connect_device", connect)
+
+
+def connect_raises(monkeypatch: pytest.MonkeyPatch, error: BaseException) -> None:
+    def connect() -> NoReturn:
+        raise error
 
     monkeypatch.setattr(device, "connect_device", connect)
 

@@ -1,8 +1,8 @@
 """Typed reads of what the tests get back, JSON bodies and SQLite rows (json.loads and sqlite3 both hand
-back Any; the row reads build on shared.sqlrows), database seeding, fake urlopen() and subprocess.run(),
-running scraper.py as a script, and the root profile with its feed fixture, shared across test modules."""
+back Any; the row reads build on shared.sqlrows), database seeding, scripted replies for the fakes, fake
+urlopen() and subprocess.run(), running scraper.py's command line, and the root profile with its feed fixture,
+shared across test modules."""
 
-import runpy
 import sqlite3
 import subprocess
 import sys
@@ -11,11 +11,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Self, Unpack
+from typing import Self, TypeIs, Unpack
 
 import igprofiles
 import pytest
-from devtools import ROOT
+import scraper
 from httpx2 import Response
 from igprofiles import BaseProfile
 from instadroid import config, db
@@ -66,6 +66,33 @@ def sql_column(cur: sqlite3.Cursor) -> list[SqlValue]:
     return [sqlrows.cell(row, 0) for row in sqlrows.fetch_all(cur)]
 
 
+def sql_strs(cur: sqlite3.Cursor) -> list[str]:
+    """The first column of every remaining row, which must be text."""
+    return [sqlrows.must_str(row, 0) for row in sqlrows.fetch_all(cur)]
+
+
+def sql_rows(cur: sqlite3.Cursor) -> list[tuple[SqlValue, ...]]:
+    """Every remaining row as a tuple."""
+    return [sqlrows.values(row) for row in sqlrows.fetch_all(cur)]
+
+
+def _is_queue[T](reply: T | list[T]) -> TypeIs[list[T]]:
+    return isinstance(reply, list)
+
+
+def scripted_reply[T, D](replies: dict[str, T | list[T]], command: str, default: D) -> T | D:
+    """What a fake answers `command` with: the reply of the first prefix in `replies` it starts with ("" matches
+    every command), else `default`. A list holds one reply per call, its last one repeating."""
+    prefix: str
+    reply: T | list[T]
+    for prefix, reply in replies.items():
+        if command.startswith(prefix):
+            if not _is_queue(reply):
+                return reply
+            return reply.pop(0) if len(reply) > 1 else reply[0]
+    return default
+
+
 def record_run_ago(
     con: sqlite3.Connection,
     minutes: float,
@@ -84,6 +111,15 @@ def record_drift_baseline(con: sqlite3.Connection, runs: int = 5) -> None:
     """`runs` successful runs, the baseline a selector-drift check compares a run with."""
     for _ in range(runs):
         record_run_ago(con, 0, cards_per_screen=4.0, share_captioned=0.8, share_complete=0.9)
+
+
+def _write_media(media_file: str | None, media: bytes | None) -> None:
+    """MEDIA_DIR/`media_file` with the bytes `media`, parent directories included; nothing when either is
+    None."""
+    if media_file and media is not None:
+        path: Path = config.MEDIA_DIR / media_file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(media)
 
 
 def insert_post(
@@ -109,10 +145,7 @@ def insert_post(
     `media=None` leaves the file to the caller. `dated=False` leaves its posted date and time empty, as for a
     card that showed none; otherwise it was posted when it was scraped."""
     ts: str = ((now or datetime.now(UTC)) - timedelta(days=days_old)).isoformat()
-    if media_file and media is not None:
-        path: Path = config.MEDIA_DIR / media_file
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(media)
+    _write_media(media_file, media)
     con.execute(
         "INSERT INTO posts (id, username, kind, posted_date, caption, media_file, scraped_at, hash, url, place,"
         " posted_at, updated_at, permalink_attempts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -131,8 +164,10 @@ def insert_story(
     *,
     username: str = "u",
     media_file: str | None = None,
+    media: bytes | None = b"x",
 ) -> None:
-    """A story row; any media file is the caller's to write."""
+    """A story row. A `media_file` is written as insert_post() writes one."""
+    _write_media(media_file, media)
     con.execute(
         "INSERT INTO stories (id, username, media_file, kind, posted_date, scraped_at)"
         " VALUES (?,?,?,'story','1h',?)",
@@ -142,9 +177,9 @@ def insert_story(
 
 
 def run_scraper(monkeypatch: pytest.MonkeyPatch, *args: str) -> None:
-    """Run `python scraper.py *args` in this process."""
+    """Run `python scraper.py *args` in this process (test_scraper_cli runs it as a script once)."""
     monkeypatch.setattr(sys, "argv", ["scraper.py", *args])
-    runpy.run_path(str(ROOT / "app" / "scraper.py"), run_name="__main__")
+    scraper.main(list(args))
 
 
 def fake_run(

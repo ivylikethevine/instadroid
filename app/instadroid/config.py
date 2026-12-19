@@ -199,7 +199,7 @@ FAILURE_BACKOFF_MAX_HOURS: float = float(os.environ.get("FAILURE_BACKOFF_MAX_HOU
 MAX_RUNS_PER_DAY: int = env.env_max_runs_per_day()
 # 0 (default): on startup, wait out whatever's left of the poll interval since the last recorded run
 # before scraping, so a `docker compose up`, recreate or crash-restart isn't an extra off-schedule
-# scrape (see scrape._startup_wait_seconds()). 1: scrape immediately on every start, the old behavior.
+# scrape (see scrape.startup_wait_seconds()). 1: scrape immediately on every start, the old behavior.
 SCRAPE_ON_STARTUP: bool = _flag("SCRAPE_ON_STARTUP", False)
 # Readers' refresh URLs, whitespace-separated, each requested after a run stores something new so the
 # reader fetches now instead of waiting out its own poll interval or per-feed TTL (see

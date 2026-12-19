@@ -60,6 +60,7 @@ all-scopes = true
 testpaths = ["tests"]
 pythonpath = ["app"]
 cache_dir = "local/.pytest_cache"
+markers = ["real_adb: run the real adb CLI rather than conftest's fake (tests/fakeadb.py)"]
 
 [tool.coverage.run]
 data_file = "local/.coverage"

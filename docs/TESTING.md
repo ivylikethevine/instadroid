@@ -29,8 +29,8 @@ pytest -q --cov --cov-report=term-missing    # with coverage; fails under the fl
 
 Hermetic: no emulator, no Instagram account, no network. The device-driving code (login, feed
 navigation, share sheet, carousels, stories, the scrape loop) runs against `tests/fakedevice.py`, the
-feed server against FastAPI's test client (`tests/feedclient.py`), and every database is a temporary
-SQLite file.
+adb CLI against `tests/fakeadb.py`, the feed server against FastAPI's test client
+(`tests/feedclient.py`), and every database is a temporary SQLite file.
 
 **The coverage floor is 100%**, `fail_under` in `pyproject.toml`'s `[tool.coverage.report]`, measured
 over `app/`. pytest-cov enforces it, so a run under the floor fails. The README's coverage badge is
@@ -41,19 +41,19 @@ served by `pages.yml`; the badge turns bright green at that same `fail_under`.
 
 - `profile_v424` pins the root profile, `v424`, so the suite as a whole is the `v424` regression
   suite unless a test selects another;
-- `no_real_boot_wait` and `no_real_logcat` stand in for the calls that run the real `adb` binary (the
-  boot wait, device tuning, and `diagnostics.save_failure_logcat`), which on a developer host could
-  reach a live redroid;
-- `no_profile_capture` keeps capture mode off whatever the environment says;
-- `backups_in_tmp` and `control_files_in_tmp` put database backups and the poll loop's control files
-  in throwaway directories, and `no_alert_delivery` blanks `ALERT_URL` and `HEARTBEAT_URL`;
-- `no_feed_token` unsets `FEED_TOKEN` and `FEED_TOKEN_FILE`; a test needing a token sets it;
+- `fake_adb` answers the adb CLI (the boot wait, the failure logcat, the install and the login backup)
+  with `tests/fakeadb.py`, since on a developer host the real one could reach a live redroid; a test
+  marked `real_adb` keeps the real CLI. It also leaves the device tuned;
+- `isolated_settings` puts database backups and the poll loop's control files in throwaway
+  directories, blanks `ALERT_URL`, `HEARTBEAT_URL`, `FEED_TOKEN` and `FEED_TOKEN_FILE`, keeps capture
+  mode off, and turns the permalink backfill and the snapshot check off, whatever the environment says;
+  their own tests turn them back on;
 - `close_databases` closes every connection `db_init()` opened at the test's teardown, rather than
-  leaving it to garbage collection and a `ResourceWarning`;
-- `no_permalink_backfill` turns the permalink backfill off; its own tests turn it back on.
+  leaving it to garbage collection and a `ResourceWarning`.
 
-Two more are opt-in: `fast_offline`, the device-flow setup (paths under `tmp_path`, no pauses, test
-credentials), and `con`, a fresh database.
+Three more are opt-in: `fast_offline`, the device-flow setup (paths under `tmp_path`, test credentials,
+and no pauses: a sleep moves `time.time()` on instead of waiting), `con`, a fresh database, and
+`poll_window`, a fixed poll interval and retry schedule.
 
 ## Tier 2: static contracts
 

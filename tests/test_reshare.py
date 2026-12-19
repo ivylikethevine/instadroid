@@ -7,12 +7,12 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 
 import pytest
-from instadroid import capture, config, db, reshare, retention, scrape, stories, uidevice
+from instadroid import capture, config, reshare, retention, scrape, stories, uidevice
 from PIL import Image, ImageDraw, ImageOps
 from shared import sqlrows
 
 from tests.deviceflows import feed_device, run_caps
-from tests.support import insert_post, insert_story
+from tests.support import insert_post, insert_story, sql_strs
 
 WIDTH: int = 540
 HEIGHT: int = 828
@@ -121,7 +121,9 @@ def _store_story(con: sqlite3.Connection, story_id: str, frame: Image.Image | No
         media_file = f"stories/{story_id}.webp"
         (config.MEDIA_DIR / "stories").mkdir(exist_ok=True)
         capture.save_media(frame, config.MEDIA_DIR / media_file)
-    insert_story(con, story_id, datetime.now(UTC).isoformat(), username="alice", media_file=media_file)
+    insert_story(
+        con, story_id, datetime.now(UTC).isoformat(), username="alice", media_file=media_file, media=None
+    )
 
 
 def _store_post(con: sqlite3.Connection, post_id: str, img: Image.Image | None) -> None:
@@ -148,8 +150,12 @@ def test_only_a_bare_reshare_of_a_stored_post_is_deleted(
 
     assert reshare.drop_reshared_stories(con, "") == 1
 
-    left: list[sqlite3.Row] = sqlrows.fetch_all(con.execute("SELECT id FROM stories ORDER BY id"))
-    assert [sqlrows.must_str(r, 0) for r in left] == ["captioned", "fileless", "lost", "own"]
+    assert sql_strs(con.execute("SELECT id FROM stories ORDER BY id")) == [
+        "captioned",
+        "fileless",
+        "lost",
+        "own",
+    ]
     retention.prune_old_posts(con)  # the run's orphan sweep takes the dropped story's file
     assert not (config.MEDIA_DIR / "stories" / "bare.webp").exists()
     assert (config.MEDIA_DIR / "stories" / "captioned.webp").exists()
@@ -169,9 +175,7 @@ def _count_decodes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 def _thumbnail_files(con: sqlite3.Connection) -> list[str]:
-    return [
-        sqlrows.must_str(r, 0) for r in sqlrows.fetch_all(con.execute("SELECT file FROM post_thumbnails"))
-    ]
+    return sql_strs(con.execute("SELECT file FROM post_thumbnails"))
 
 
 def test_each_file_is_decoded_once_and_its_thumbnails_kept(
@@ -229,7 +233,7 @@ def test_stories_from_before_the_run_are_left_alone(con: sqlite3.Connection) -> 
 
 @pytest.mark.usefixtures("fast_offline")
 def test_a_run_checks_its_stories_after_its_posts_and_counts_what_is_left(
-    monkeypatch: pytest.MonkeyPatch,
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run_caps(monkeypatch, slides=1, scrolls=1)
     started: str = datetime.now(UTC).isoformat()
@@ -240,13 +244,11 @@ def test_a_run_checks_its_stories_after_its_posts_and_counts_what_is_left(
 
     def one_reshared(con: sqlite3.Connection, since: str) -> int:
         assert since >= started
-        posts_stored.append(
-            sqlrows.must_int(sqlrows.fetch_all(con.execute("SELECT COUNT(*) FROM posts"))[0], 0)
-        )
+        posts_stored.append(sqlrows.scalar_int(con.execute("SELECT COUNT(*) FROM posts")) or 0)
         return 1
 
     monkeypatch.setattr(stories, "scrape_stories", two_stories)
     monkeypatch.setattr(reshare, "drop_reshared_stories", one_reshared)
-    stats: scrape.RunStats = scrape.scrape_once(feed_device(), db.db_init())
+    stats: scrape.RunStats = scrape.scrape_once(feed_device(), con)
     assert posts_stored == [stats["new"]] and stats["new"] == 2
     assert stats["metrics"].get("new_stories") == 1

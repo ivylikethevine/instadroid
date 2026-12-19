@@ -1,18 +1,32 @@
 """scraper.py's subcommands, run the way `python scraper.py ...` runs them, with the device, the scrape and
 the installer replaced so nothing reaches a real device."""
 
+import runpy
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from typing import NoReturn
 
 import igprofiles
 import pytest
+from devtools import ROOT
 from instadroid import config, db, device, diagnostics, install, loginbackup, navigation, scrape, tune
 
+from tests.fakeadb import FakeAdb
 from tests.fakedevice import FakeDevice
-from tests.support import fake_run, insert_post, record_run_ago, run_scraper
+from tests.support import insert_post, record_run_ago, run_scraper
 
 pytestmark: pytest.MarkDecorator = pytest.mark.usefixtures("scraper_cli")
+
+
+def test_scraper_py_runs_as_a_script(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`python scraper.py ...`: the `__main__` block hands the command line to main()."""
+    monkeypatch.setattr(sys, "argv", ["scraper.py", "compat"])
+    _ = runpy.run_path(str(ROOT / "app" / "scraper.py"), run_name="__main__")
+    assert "(no runs that reached the device yet)" in capsys.readouterr().out
 
 
 def test_profiles_lists_what_each_covers_and_the_default_install(
@@ -122,15 +136,15 @@ def test_dump_saves_the_current_screen(
 
 
 def test_doctor_prints_the_report_over_plain_adb(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # The report's only route to the device.
-    calls: list[list[str]] = fake_run(monkeypatch, returncode=1, stderr="error: device offline")
+    fake_adb.replies[""] = subprocess.CompletedProcess(["adb"], 1, "", "error: device offline")
     run_scraper(monkeypatch, "doctor")
     out: str = capsys.readouterr().out
     assert "\ninstadroid doctor " in out and "no runs recorded yet" in out  # after db_init's migration log
     assert f"adb can't reach {config.ADB_ADDR} (no answer)" in out
-    assert calls[0] == ["adb", "-s", config.ADB_ADDR, "get-state"]
+    assert fake_adb.calls[0] == ["get-state"]
 
 
 def test_compat_lists_run_pairs(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

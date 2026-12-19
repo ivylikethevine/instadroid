@@ -65,10 +65,16 @@ def _insert_story(
     media_file: str | None = None,
 ) -> None:
     scraped_at: str = (datetime.now(UTC) - timedelta(days=days_old)).isoformat()
-    if media_file:
-        (config.MEDIA_DIR / "stories").mkdir(parents=True, exist_ok=True)
-        (config.MEDIA_DIR / media_file).write_bytes(b"x")
     insert_story(con, story_id, scraped_at, username=username, media_file=media_file)
+
+
+def test_the_orphan_sweep_leaves_a_missing_media_directory_alone(
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing: Path = config.MEDIA_DIR / "missing"
+    monkeypatch.setattr(config, "MEDIA_DIR", missing)
+    retention.prune_old_posts(con)  # a run that captured nothing: no media directory yet
+    assert not missing.exists()
 
 
 def test_prune_expired_stories_deletes_rows_and_media_past_retain_days(

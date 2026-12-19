@@ -2,18 +2,13 @@
 
 import subprocess
 import time
-from collections.abc import Callable
 
 import pytest
 from instadroid import config, tune
 
 from tests.deviceflows import feed_device
+from tests.fakeadb import FakeAdb
 from tests.fakedevice import FakeDevice
-from tests.support import fake_run
-
-REAL_WAIT_FOR_BOOT: Callable[[str, float], bool] = (
-    tune.wait_for_boot
-)  # conftest's autouse fixture stubs the attribute for the suite
 
 
 @pytest.fixture
@@ -56,23 +51,19 @@ def test_tune_device_runs_once_per_process_in_one_round_trip(
     assert tune.tune_device(d, force=True)  # `scraper.py tune` still works
 
 
-def test_wait_for_boot_polls_until_the_property_flips(monkeypatch: pytest.MonkeyPatch) -> None:
-    answers: list[str] = ["", "0", "1"]
+def test_wait_for_boot_polls_until_the_property_flips(
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_adb.replies["shell getprop sys.boot_completed"] = ["", "0\n", "1\n"]
     sleeps: list[float] = []
-
-    def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
-        if cmd[1] == "connect":  # re-connected before every poll: no transport until adbd listens
-            return subprocess.CompletedProcess(cmd, 0, "connected to 127.0.0.1:5555\n", "")
-        assert cmd[:4] == ["adb", "-s", "127.0.0.1:5555", "shell"]
-        return subprocess.CompletedProcess(cmd, 0, answers.pop(0) + "\n", "")
-
-    monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(time, "sleep", sleeps.append)
-    assert REAL_WAIT_FOR_BOOT("127.0.0.1:5555", 600)
-    assert sleeps == [5, 5] and answers == []
+    assert tune.wait_for_boot("127.0.0.1:5555", 600)
+    assert sleeps == [5, 5]
+    # Re-connected before every poll: no transport until adbd listens.
+    assert fake_adb.calls == [["connect", "127.0.0.1:5555"], ["shell", "getprop", "sys.boot_completed"]] * 3
 
 
-def test_wait_for_boot_gives_up_after_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_wait_for_boot_gives_up_after_the_timeout(fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch) -> None:
     clock: list[float] = [0.0]
 
     def monotonic() -> float:
@@ -82,10 +73,10 @@ def test_wait_for_boot_gives_up_after_the_timeout(monkeypatch: pytest.MonkeyPatc
     def sleeps_nothing(seconds: float) -> None:
         pass
 
-    fake_run(monkeypatch, raises=OSError("no adb"))
+    fake_adb.replies["connect"] = OSError("no adb")
     monkeypatch.setattr(time, "monotonic", monotonic)
     monkeypatch.setattr(time, "sleep", sleeps_nothing)
-    assert not REAL_WAIT_FOR_BOOT("127.0.0.1:5555", 150)
+    assert not tune.wait_for_boot("127.0.0.1:5555", 150)
 
 
 @pytest.mark.usefixtures("untuned")

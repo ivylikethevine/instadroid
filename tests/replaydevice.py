@@ -15,7 +15,6 @@ same direction; a selector tap, one with the same selector; a key press, the sam
 from pathlib import Path
 
 from instadroid import recording
-from lxml import etree
 from shared import jsonvalues
 from shared.jsonvalues import JSON
 
@@ -141,12 +140,12 @@ class ReplaySelector(FakeSelector):
 
 
 class ReplayDevice(FakeDevice):
-    def __init__(self, directory: Path, ig_version: str = "445.0.0.45.83") -> None:
+    def __init__(self, directory: Path) -> None:
         self.tape: list[recording.Step] = load_tape(directory)
         screens: dict[str, str] = {
             step["screen"]: (directory / step["screen"]).read_text() for step in self.tape
         }
-        super().__init__(screens, self.tape[0]["screen"], ig_version=ig_version)
+        super().__init__(screens, self.tape[0]["screen"])
         self.step: int = 0
         self.done: int = 0  # how many of the next acted-on step's actions have been made
         self.divergences: list[tuple[int, recording.Action]] = []
@@ -195,22 +194,17 @@ class ReplayDevice(FakeDevice):
         current: recording.Step = self.tape[self.step]
         if "package" in current:
             return {"package": current["package"]}
-        root: etree._Element = etree.fromstring(self.screens[self.screen].encode())
-        packages: set[str] = {n.get("package") or "" for n in root.iter("node")}
+        packages: set[str] = {n.get("package") or "" for n in self.nodes()}
         return {"package": IG_PKG if IG_PKG in packages else LAUNCHER_PKG}
 
     def app_start(self, package_name: str, activity: str | None = None, stop: bool = False) -> None:
-        self.launches.append(activity)
         self.did({"kind": "start"})
 
     def press(self, key: str) -> None:
-        self.presses.append(key)
         self.did({"kind": "press", "key": key})
 
     def swipe(self, fx: int, fy: int, tx: int, ty: int, duration: float | None = None) -> None:
-        self.swipes.append((fx, fy, tx, ty))
         self.did({"kind": "swipe", "path": [fx, fy, tx, ty]})
 
     def click(self, x: int, y: int) -> None:
-        self.taps.append((x, y))
         self.did({"kind": "click", "point": [x, y]})

@@ -464,7 +464,7 @@ def test_rename_account_keeps_the_allowlist_in_sync(
 
     db.rename_account(con, "old_handle", "new_handle")
 
-    assert set(sql_column(con.execute("SELECT username FROM following"))) == {after}
+    assert db.following_set(con) == {after}
 
 
 @pytest.mark.parametrize(

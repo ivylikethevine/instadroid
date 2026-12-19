@@ -37,7 +37,7 @@ from . import (
 from .common import log
 
 
-def _startup_wait_seconds(con: sqlite3.Connection, now: datetime | None = None) -> float:
+def startup_wait_seconds(con: sqlite3.Connection, now: datetime | None = None) -> float:
     """Seconds to wait before the first scrape after the process starts: whatever's left of the
     interval since the last recorded run finished. That interval is the first RETRY_DELAYS_MINUTES
     entry if the last run failed transiently (the retry it would have had), otherwise a normally
@@ -727,7 +727,7 @@ def _poll_loop(con: sqlite3.Connection) -> None:
     attempt: int = 0  # consecutive transient-failure retries so far
     failures: int = db.consecutive_failures(con)  # failed runs in a row, restarts included
     wait: float
-    if wait := _startup_wait_seconds(con):
+    if wait := startup_wait_seconds(con):
         log(
             f"last run was recent; waiting {wait / 60:.1f}m before the first scrape (SCRAPE_ON_STARTUP=1 skips)"
         )

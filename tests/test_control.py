@@ -6,7 +6,6 @@ import time
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import NoReturn
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,7 +14,7 @@ from instadroid import config, control, device, scrape
 from shared import control as files
 from shared.jsonvalues import JSON
 
-from tests.deviceflows import StopLoop, sleeps_then, stop_at_first_run
+from tests.deviceflows import StopLoop, connect_raises, sleeps_then, stop_at_first_run
 from tests.feedclient import add_runs, make_app
 from tests.support import json_body, json_object, record_run_ago
 
@@ -65,10 +64,9 @@ def test_a_needs_human_error_holds_all_later_runs(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def challenge() -> NoReturn:
-        raise RuntimeError("Instagram wants a human: 'Confirm it's you' screen; see /debug")
-
-    monkeypatch.setattr(device, "connect_device", challenge)
+    connect_raises(
+        monkeypatch, RuntimeError("Instagram wants a human: 'Confirm it's you' screen; see /debug")
+    )
     stats: scrape.RunStats | None
     exc: Exception | None
     stats, exc = scrape.run_recorded(con)
@@ -77,11 +75,9 @@ def test_a_needs_human_error_holds_all_later_runs(
     assert "holding all runs until `scraper.py unlock`" in capsys.readouterr().out
     # A device failure, by contrast, is retried and never holds.
     control.set_lock(False)
-
-    def offline() -> NoReturn:
-        raise device.DeviceNotReady("could not bring com.instagram.android to the foreground")
-
-    monkeypatch.setattr(device, "connect_device", offline)
+    connect_raises(
+        monkeypatch, device.DeviceNotReady("could not bring com.instagram.android to the foreground")
+    )
     scrape.run_recorded(con)
     assert not control.locked()
 

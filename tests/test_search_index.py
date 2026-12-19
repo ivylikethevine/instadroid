@@ -8,7 +8,7 @@ import pytest
 from instadroid import config, db, retention
 from shared import sqlrows
 
-from tests.support import fetch_row, insert_post
+from tests.support import fetch_row, insert_post, sql_strs
 
 STAMP: str = "2026-09-14T00:00:00+00:00"
 
@@ -19,7 +19,7 @@ def _matches(con: sqlite3.Connection, word: str) -> set[str]:
         "SELECT post_id FROM posts_fts JOIN posts_fts_ids ON fts_id = posts_fts.rowid WHERE posts_fts MATCH ?",
         (word,),
     )
-    return {sqlrows.must_str(r, 0) for r in sqlrows.fetch_all(cur)}
+    return set(sql_strs(cur))
 
 
 def _assert_in_step(con: sqlite3.Connection) -> None:

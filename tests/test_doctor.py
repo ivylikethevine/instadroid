@@ -6,7 +6,8 @@ import subprocess
 import pytest
 from instadroid import adbcli, config, control, db, doctor
 
-from tests.support import fake_run, record_run_ago
+from tests.fakeadb import FakeAdb
+from tests.support import record_run_ago
 
 
 def _adb(answers: dict[str, str]) -> doctor.Adb:
@@ -90,11 +91,11 @@ def test_doctor_reports_a_manual_lock_and_a_run_with_unreadable_timestamps(con: 
     assert "2026-09-16T10:00        ?  new=0" in out  # no duration without both timestamps
 
 
-def test_adb_run_returns_stdout_only_when_adb_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[list[str]] = fake_run(monkeypatch, stdout="device\n")
+def test_adb_run_returns_stdout_only_when_adb_succeeds(fake_adb: FakeAdb) -> None:
+    fake_adb.replies["get-state"] = "device\n"
     assert adbcli.adb_run(["get-state"]) == "device\n"
-    assert calls == [["adb", "-s", config.ADB_ADDR, "get-state"]]
-    fake_run(monkeypatch, returncode=1, stderr="error: device offline")
+    assert fake_adb.calls == [["get-state"]]
+    fake_adb.replies["get-state"] = subprocess.CompletedProcess(["adb"], 1, "", "error: device offline")
     assert adbcli.adb_run(["get-state"]) is None
 
 
@@ -103,8 +104,6 @@ def test_adb_run_returns_stdout_only_when_adb_succeeds(monkeypatch: pytest.Monke
     [FileNotFoundError("adb"), subprocess.TimeoutExpired(["adb"], config.LOGCAT_TIMEOUT)],
     ids=["missing", "hanging"],
 )
-def test_adb_run_answers_none_when_adb_is_missing_or_hangs(
-    monkeypatch: pytest.MonkeyPatch, failure: Exception
-) -> None:
-    fake_run(monkeypatch, raises=failure)
+def test_adb_run_answers_none_when_adb_is_missing_or_hangs(fake_adb: FakeAdb, failure: Exception) -> None:
+    fake_adb.replies["get-state"] = failure
     assert adbcli.adb_run(["get-state"]) is None
