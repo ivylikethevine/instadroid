@@ -3,7 +3,8 @@ carousel slides, avatars."""
 
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 from lxml import etree
@@ -38,9 +39,8 @@ def expand_caption(d: uidevice.Device, p: parsing.Post) -> str:
         except Exception as e:
             log(f"WARN: caption expand tap failed for {p['username']}:", repr(e))
             break
-        root: etree._Element = etree.fromstring(xml.encode())
         n: etree._Element
-        for n in root.iter("node"):
+        for n in parsing.nodes(xml):
             if n.get("class") != SELECTORS["caption_class"]:
                 continue
             cleaned: str = parsing.clean_caption(n.get("text") or "", p["username"])
@@ -314,6 +314,30 @@ def _avatar_bounds(header_bounds: str) -> tuple[int, int, int, int] | None:
     return x1 + pad, y1 + pad, x1 + pad + (size - 2 * pad), y2 - pad
 
 
+_shot: list[Image.Image] | None = None  # inside one_screenshot(): the screen's one shot, once taken
+
+
+@contextmanager
+def one_screenshot() -> Generator[None]:
+    """Within, capture_avatar() crops every avatar from one screenshot, taken when the first is due:
+    for the avatars of one screen, with nothing tapped or scrolled in between."""
+    global _shot
+    _shot = []
+    try:
+        yield
+    finally:
+        _shot = None
+
+
+def _screenshot(d: uidevice.Device) -> Image.Image:
+    """d.screenshot(), or inside one_screenshot() the one it took."""
+    if _shot is None:
+        return d.screenshot()
+    if not _shot:
+        _shot.append(d.screenshot())
+    return _shot[0]
+
+
 @versioned
 def capture_avatar(d: uidevice.Device, header_bounds: str, username: str) -> str | None:
     """Crop the account's avatar from its own feed header and save it once per account, in its own
@@ -325,7 +349,7 @@ def capture_avatar(d: uidevice.Device, header_bounds: str, username: str) -> str
         return None
     avatar_dir: Path = config.MEDIA_DIR / "avatars"
     avatar_dir.mkdir(parents=True, exist_ok=True)
-    img: Image.Image = d.screenshot()
+    img: Image.Image = _screenshot(d)
     fn: str = f"{safe_user}{media_ext()}"
     save_media(img.crop(box), avatar_dir / fn)
     # The orphan sweep never looks in avatars/, so drop this account's avatar in any other format

@@ -146,8 +146,7 @@ def main(argv: list[str]) -> None:
                 device.force_stop(d, config.IG_PKG)  # don't leave ~800MiB resident for whatever runs next
         case ["profiles", *_]:
             _print_profiles()
-        case ["install", *args] if len([a for a in args if a != "--force"]) <= 1:
-            version = [a for a in args if a != "--force"]
+        case ["install", *args] if len(version := [a for a in args if a != "--force"]) <= 1:
             snapshot: str | None
             if (snapshot := install.snapshot_problem()) and "--force" not in args:
                 sys.exit(

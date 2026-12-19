@@ -279,8 +279,11 @@ class FakeDevice:
                 return Out(reply)
         if "resolve-activity" in joined:
             return Out(f"priority=0 preferredOrder=0\n{IG_PKG}/com.instagram.mainactivity.LauncherActivity")
+        if joined.startswith("pm path"):
+            return Out(f"package:/data/app/{IG_PKG}-1/base.apk" if IG_PKG in self.installed else "")
         if joined.startswith("dumpsys package"):
-            return Out(f"  Package [{IG_PKG}]\n    versionName={self.ig_version}\n")
+            installed: bool = IG_PKG in self.installed
+            return Out(f"  Package [{IG_PKG}]\n    versionName={self.ig_version}\n" if installed else "")
         if joined.startswith("getprop "):
             return Out("\n".join(self.props.get(c.split()[-1], "") for c in joined.split("; ")))
         return Out("")

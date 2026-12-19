@@ -64,6 +64,11 @@ class Recorder:
         self._failed: bool = False
         directory.mkdir(parents=True, exist_ok=True)
 
+    @property
+    def wrapped(self) -> uidevice.Device:
+        """The device every call is passed on to."""
+        return self._d
+
     # --- the tape -----------------------------------------------------------------------------
     def _save_step(self, xml: str) -> None:
         """Add the screen in front as a step, unless nothing was done and nothing changed."""

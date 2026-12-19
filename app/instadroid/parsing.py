@@ -4,6 +4,7 @@ list, timestamps, and post identity. No device access, so it's what the replay t
 import re
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, tzinfo
+from functools import lru_cache
 from typing import NotRequired, TypedDict
 
 from igprofiles.screens import id_matches
@@ -57,6 +58,26 @@ def parse_posted_at(text: str, now: datetime, tz: tzinfo = UTC) -> tuple[datetim
     return None
 
 
+def posted_at_or_none(
+    text: str | None, now: datetime | None, tz: tzinfo = UTC
+) -> tuple[datetime | None, int | None]:
+    """parse_posted_at(), as (None, None) when there's no text, no `now` or nothing to parse."""
+    parsed: tuple[datetime, int] | None = parse_posted_at(text, now, tz) if text and now else None
+    return parsed if parsed else (None, None)
+
+
+@lru_cache(maxsize=1)
+def tree(xml: str) -> etree._Element:
+    """A hierarchy dump parsed, the last one kept: every parser here reads the same screen's dump in
+    turn. Read-only; a caller that changes a tree parses its own."""
+    return etree.fromstring(xml.encode())
+
+
+def nodes(xml: str) -> Iterator[etree._Element]:
+    """Every node of a hierarchy dump, in document order."""
+    return tree(xml).iter("node")
+
+
 def is_weak_caption(caption: str | None) -> bool:
     return not caption or bool(_WEAK_CAPTION.match(caption))
 
@@ -70,16 +91,29 @@ def restriction_text(xml: str) -> str | None:
     wanted: list[tuple[str, str]] = [
         (" ".join(t.casefold().split()), t) for t in SELECTORS["restriction_texts"]
     ]
-    root: etree._Element = etree.fromstring(xml.encode())
     n: etree._Element
     value: str | None
-    for n in root.iter("node"):
+    for n in nodes(xml):
         for value in (n.get("text"), n.get("content-desc")):
             shown: str = " ".join((value or "").casefold().split())
             match: str | None = next((t for key, t in wanted if shown.startswith(key)), None)
             if match:
                 return match
     return None
+
+
+_SHARED_HEADER: re.Pattern[str] = re.compile(r"^([\w.]+) and (?:([\w.]+)|\d+ others?)$")
+
+
+def shared_post(xml: str, owner: str, username: str) -> bool:
+    """Whether a card on this screen is headed by both accounts ("a and b"), or by one of them and
+    others it doesn't name: a post they share, which either may head, not one account renamed."""
+    n: etree._Element
+    for n in nodes(xml):
+        m: re.Match[str] | None = _SHARED_HEADER.match(n.get("text") or n.get("content-desc") or "")
+        if m and {m.group(1), m.group(2) or m.group(1)} <= {owner, username}:
+            return True
+    return False
 
 
 class PostIdentity(TypedDict):
@@ -113,7 +147,7 @@ def same_post(existing: PostIdentity, candidate: PostIdentity) -> bool:
     ecap, ccap = existing.get("caption") or "", candidate.get("caption") or ""
     if is_weak_caption(ecap) or is_weak_caption(ccap):
         return True
-    return ecap[:200] == ccap[:200]
+    return ecap[:CAPTION_MATCH_CHARS] == ccap[:CAPTION_MATCH_CHARS]
 
 
 @versioned
@@ -122,11 +156,8 @@ def parse_following_list(xml: str) -> list[str]:
     appear. Deliberately narrow: only the row's own username TextView (follow_list_username) is
     matched, so the "Categories" suggestion cards above the list (own resource-ids: title/subtitle)
     and the "Sorted by ..." header can never be mistaken for a followed account."""
-    root: etree._Element = etree.fromstring(xml.encode())
     rid: str = SELECTORS["follow_list_username_id"]
-    rows: Iterator[etree._Element] = (
-        n for n in root.iter("node") if id_matches(n.get("resource-id") or "", rid)
-    )
+    rows: Iterator[etree._Element] = (n for n in nodes(xml) if id_matches(n.get("resource-id") or "", rid))
     text: str | None
     return [text for n in rows if (text := n.get("text"))]
 
@@ -186,20 +217,19 @@ def parse_hierarchy(xml: str) -> list[Post]:
     header belongs to it. Rows that appear before the first header belong to a post whose header
     has already scrolled off the top; we identify that one from its caption ("<user> text") and
     media description instead."""
-    root: etree._Element = etree.fromstring(xml.encode())
     posts: list[Post] = []
     cur: Post | None = None
     # The action bar floats over the list; remember where it ends so crops can skip it.
     clip_top: int = 0
     n: etree._Element
-    for n in root.iter("node"):
+    for n in nodes(xml):
         if id_matches(n.get("resource-id") or "", SELECTORS["action_bar_id"]):
             b: tuple[int, int, int, int] | None
             if b := common.parse_bounds(n.get("bounds")):
                 clip_top = b[3]
             break
     in_list: bool = False
-    for n in root.iter("node"):
+    for n in nodes(xml):
         rid: str = n.get("resource-id") or ""
         desc: str = n.get("content-desc") or ""
         text: str = n.get("text") or ""
@@ -296,7 +326,13 @@ def parse_hierarchy(xml: str) -> list[Post]:
     # A card with neither a caption nor a media description can't be identified (post_id() would
     # hash nothing but the username); leave it out and it will be picked up on a later dump once
     # more of it has rendered, instead of being stored as an empty placeholder.
-    return [p for p in posts if p["username"] and (p["caption"] or p["alt"])]
+    return [p for p in posts if p["username"] and shown_text(p)]
+
+
+def shown_text(p: Post) -> str:
+    """What a card says about its post: its caption, or without one its media description. What a
+    stored post's caption holds, and what identifies a card without a date."""
+    return p["caption"] or p["alt"]
 
 
 @versioned
@@ -317,11 +353,10 @@ def parse_story_tray(xml: str) -> list[StoryItem]:
     "<user>'s story, <index> of <total>, Unseen." — used only to prioritize which accounts to
     open, since the stories table (keyed by a content hash, not this label) is the actual record
     of what's already been captured."""
-    root: etree._Element = etree.fromstring(xml.encode())
     tray: etree._Element | None = next(
         (
             n
-            for n in root.iter("node")
+            for n in nodes(xml)
             if any(id_matches(n.get("resource-id") or "", v) for v in SELECTORS["story_tray_ids"])
         ),
         None,
@@ -353,6 +388,9 @@ def parse_story_tray(xml: str) -> list[StoryItem]:
 # capture.expand_caption() has expanded it: a post is stored under both keys (posts.hash and
 # posts.alt_hash). A shorter key wouldn't fix that, since an account's posts often open alike.
 CAPTION_KEY_CHARS: int = 40
+# How much of two captions must agree for them to be the same post's (same_post(), and db.py's match of
+# a card without a date): enough to tell apart posts that open alike.
+CAPTION_MATCH_CHARS: int = 200
 
 
 def caption_key(caption: str) -> str:
@@ -386,18 +424,18 @@ def alt_key(alt: str) -> str:
     return re.sub(r"\d+", "", alt.split(",")[0])
 
 
-def _post_key(p: Post) -> str:
-    """What post_id() hashes. Must not depend on anything that changes while the post sits in the
-    feed: like counts, relative dates, carousel index, whether the caption is truncated. db.py's
-    rehash migration recomputes the same key from stored rows, so change them together."""
-    key: str = caption_key(p["caption"]) if p["caption"] else alt_key(p["alt"])
+def keyed_id(username: str, key: str) -> str:
+    """The id of an account's post whose caption_key() or alt_key() is `key`: post_id() for a card,
+    and what db.py's migrations recompute for a stored post."""
     # No kind here: a header-less video card has no media description to infer it from.
-    return f"{p['username']}|{key}"
+    return common.digest(f"{username}|{key}")
 
 
 def post_id(p: Post) -> str:
-    """Cheap identity for the first-pass 'have we stored this' check."""
-    return common.digest(_post_key(p))
+    """Cheap identity for the first-pass 'have we stored this' check. Must not depend on anything that
+    changes while the post sits in the feed: like counts, relative dates, carousel index, whether the
+    caption is truncated."""
+    return keyed_id(p["username"], caption_key(p["caption"]) if p["caption"] else alt_key(p["alt"]))
 
 
 @versioned

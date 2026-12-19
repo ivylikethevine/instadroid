@@ -14,11 +14,29 @@ from .versioning import SELECTORS, versioned
 
 
 def _prepare_app(d: uidevice.Device) -> None:
-    """The common start of every navigation: logged in, in front, prompts dismissed, no sheet open."""
+    """The common start of every navigation: logged in and in front (ensure_logged_in() leaves it so),
+    prompts dismissed, no sheet open."""
     ensure_logged_in(d)
-    device.ensure_foreground(d)
     _dismiss_interstitials(d)  # notification / location / "set up on new device" prompts
     close_sheets(d)
+
+
+def _step_out(d: uidevice.Device) -> None:
+    """Back out of a screen that isn't the one being looked for, before another try."""
+    d.press("back")
+    device.human_pause(1, 2)
+
+
+def _navigate(d: uidevice.Device, attempt: Callable[[int], bool], failure: str, dump_name: str) -> bool:
+    """Up to four tries at reaching a screen, `attempt(n)` each, True once one does. After the last,
+    log `failure`, save a dump under `dump_name` and return False."""
+    n: int
+    for n in range(4):
+        if attempt(n):
+            return True
+    log(f"WARN: {failure} (dump saved)")
+    diagnostics.dump_debug(d, dump_name)
+    return False
 
 
 @versioned
@@ -73,11 +91,10 @@ def _update_instagram(d: uidevice.Device, title: str) -> None:
         # Not a refusal: the installed build won't run at all, and a snapshot needs redroid stopped.
         install.warn(f"updating Instagram with {snapshot}; take one with scripts/snapshot-android-data.sh")
     installed: str | None = install.install_instagram(d, target, downgrade=True)
-    device.launch_app(d)
-    device.human_pause(4, 6)
+    _launch_to_foreground(
+        d, f"{config.IG_PKG} {installed} did not come to the foreground after the update", "updated"
+    )
     diagnostics.dump_debug(d, "updated")
-    if not device.in_foreground(d):
-        raise DeviceNotReady(f"{config.IG_PKG} {installed} did not come to the foreground after the update")
     if _update_required(d):
         raise RuntimeError(
             f"Instagram wants a human: '{title}' screen still showing on {installed} after the update;"
@@ -111,23 +128,11 @@ def _login_form(d: uidevice.Device) -> tuple[uidevice.Selector, uidevice.Selecto
     return edits[0], edits[1]
 
 
-def _package_present(d: uidevice.Device) -> bool:
-    """A second opinion before anything is downloaded and installed over what may be a live login:
-    `pm path` lists the installed APKs. `app_list()` goes through uiautomator2's own service, which
-    has answered wrongly while the device was still settling; only when both say it's missing is it."""
-    present: bool
-    try:
-        present = "package:" in (d.shell(["pm", "path", config.IG_PKG]).output or "")
-    except Exception:
-        return False
-    if present:
-        log(f"WARN: app_list() didn't list {config.IG_PKG} but `pm path` does; not reinstalling")
-    return present
-
-
-def _login_failure(d: uidevice.Device, message: str, error: type[RuntimeError] = RuntimeError) -> NoReturn:
-    """Save a debug dump of the login screen, and raise."""
-    diagnostics.dump_debug(d, "login")
+def _login_failure(
+    d: uidevice.Device, message: str, error: type[RuntimeError] = RuntimeError, dump_name: str = "login"
+) -> NoReturn:
+    """Save a debug dump of the screen (the login screen, unless `dump_name` says otherwise), and raise."""
+    diagnostics.dump_debug(d, dump_name)
     raise error(message)
 
 
@@ -182,19 +187,21 @@ def ensure_logged_in(d: uidevice.Device) -> None:
 
 
 def _ensure_installed(d: uidevice.Device) -> None:
-    """Install Instagram if it's missing and IG_AUTO_INSTALL allows it, else raise."""
-    if config.IG_PKG in d.app_list() or _package_present(d):
+    """Install Instagram if it's missing and IG_AUTO_INSTALL allows it, else raise. A version already
+    read on this connection means it's installed, with no call to the device."""
+    if device.instagram_version(d) or device.is_installed(d):
         return
     if not config.IG_AUTO_INSTALL:
         raise RuntimeError(f"{config.IG_PKG} is not installed on the device; adb install it first")
     log(f"{config.IG_PKG} not installed; fetching and installing")
     install.install_instagram(d)
-    if config.IG_PKG not in d.app_list():
+    if not device.is_installed(d):
         raise DeviceNotReady(f"{config.IG_PKG} still not present after install")
 
 
-def _launch_to_foreground(d: uidevice.Device) -> None:
-    """Launch Instagram, retrying until it's in front."""
+def _launch_to_foreground(d: uidevice.Device, failure: str | None = None, dump_name: str = "login") -> None:
+    """Launch Instagram, retrying until it's in front; else save a dump and raise DeviceNotReady with
+    `failure`."""
     device.launch_app(d)
     device.human_pause(4, 6)
     attempt: int
@@ -208,7 +215,10 @@ def _launch_to_foreground(d: uidevice.Device) -> None:
     # still on the home screen) and ensure_logged_in() falls through to "no login screen; assume
     # session is live" — a false positive that leaves the caller thinking it's logged in.
     _login_failure(
-        d, f"could not bring {config.IG_PKG} to the foreground; see {config.DEBUG_DIR}", DeviceNotReady
+        d,
+        failure or f"could not bring {config.IG_PKG} to the foreground; see {config.DEBUG_DIR}",
+        DeviceNotReady,
+        dump_name,
     )
 
 
@@ -230,8 +240,8 @@ def _submit_login(d: uidevice.Device, form: tuple[uidevice.Selector, uidevice.Se
     pw_field.set_text(config.IG_PASSWORD)
     device.human_pause(1, 2)
     btn: uidevice.Selector | None = device.first(
-        d, description=SELECTORS["login_button_texts"]
-    ) or device.first(d, text=SELECTORS["login_button_texts"])
+        d, description=SELECTORS["login_button_texts"], text=SELECTORS["login_button_texts"]
+    )
     if btn:
         btn.click()
     else:
@@ -243,6 +253,7 @@ def _submit_login(d: uidevice.Device, form: tuple[uidevice.Selector, uidevice.Se
     if _login_form(d):
         _login_failure(d, f"still on login screen after submit (wrong password?); see {config.DEBUG_DIR}")
     log("logged in")
+    device.ensure_foreground(d)
 
 
 def _wait_until(pred: Callable[[], bool]) -> bool:
@@ -269,50 +280,57 @@ def open_following_feed(d: uidevice.Device) -> bool:
     h: int
     w, h = device.window_size(d)
     sw: uidevice.Selector = d(description=SELECTORS["feed_switcher_desc"])
-    attempt: int
-    for attempt in range(4):
+
+    def attempt(n: int) -> bool:
         # The action bar hides while scrolled; pull back to the top so we can see where we are.
+        switcher: bool = False
+        on_following: bool = False
         for _ in range(12):
-            if sw.exists(timeout=1) or _on_following_feed(d):
+            if sw.exists(timeout=1):
+                switcher = True
+                break
+            if _on_following_feed(d):
+                on_following = True
                 break
             d.swipe(w // 2, int(h * 0.3), w // 2, int(h * 0.8), duration=0.3)
             device.human_pause(0.8, 1.5)
-        if _on_following_feed(d):
-            if attempt > 0:
+        if on_following or _on_following_feed(d):
+            if n > 0:
                 diagnostics.capture_screen(d, "following_feed")
                 return True  # we navigated here a moment ago; the screen just took a while
             # Left over from the last run: leave and re-enter so the feed is fresh.
             d.press("back")
             device.human_pause(2, 3)
-            continue
-        if sw.exists(timeout=3):
-            try:
-                f: uidevice.Selector = d(text=SELECTORS["following_text"])
-                tap: int
-                for tap in range(4):  # taps get swallowed while the app is still warming up
-                    sw.click()
-                    if f.exists(timeout=5):
-                        diagnostics.capture_screen(d, "feed_switch_menu")
-                        break
-                    log(f"feed switch attempt {attempt}: switcher tap {tap} opened nothing")
-                if f.exists(timeout=1):
-                    f.click()
-                    device.human_pause(3, 5)
-                    if _wait_until(lambda: _on_following_feed(d)):
-                        diagnostics.capture_screen(d, "following_feed")
-                        return True
-                    log(f"feed switch attempt {attempt}: clicked Following but title not found")
-                else:
-                    diagnostics.dump_debug(d, f"feed_switch_menu{attempt}")
-                    d.press("back")
-            except Exception as e:  # the header can scroll away between exists() and click()
-                log("WARN: feed switcher click failed, retrying:", repr(e))
-        else:
-            d.press("back")  # some other screen; step out and retry
-            device.human_pause(1, 2)
-    log("WARN: could not open Following feed; scraping whatever feed is showing (dump saved)")
-    diagnostics.dump_debug(d, "feed_switch")
-    return False
+            return False
+        if not (switcher or sw.exists(timeout=3)):
+            _step_out(d)  # some other screen
+            return False
+        try:
+            f: uidevice.Selector = d(text=SELECTORS["following_text"])
+            tap: int
+            for tap in range(4):  # taps get swallowed while the app is still warming up
+                sw.click()
+                if f.exists(timeout=5):
+                    diagnostics.capture_screen(d, "feed_switch_menu")
+                    break
+                log(f"feed switch attempt {n}: switcher tap {tap} opened nothing")
+            if f.exists(timeout=1):
+                f.click()
+                device.human_pause(3, 5)
+                if _wait_until(lambda: _on_following_feed(d)):
+                    diagnostics.capture_screen(d, "following_feed")
+                    return True
+                log(f"feed switch attempt {n}: clicked Following but title not found")
+            else:
+                diagnostics.dump_debug(d, f"feed_switch_menu{n}")
+                d.press("back")
+        except Exception as e:  # the header can scroll away between exists() and click()
+            log("WARN: feed switcher click failed, retrying:", repr(e))
+        return False
+
+    return _navigate(
+        d, attempt, "could not open Following feed; scraping whatever feed is showing", "feed_switch"
+    )
 
 
 @versioned
@@ -327,25 +345,24 @@ def open_home_feed(d: uidevice.Device) -> bool:
     exiting the app on a second back press soon after. Already being on Home just means done."""
     _prepare_app(d)
     tab: uidevice.Selector = device.by_id(d, "home_tab_id", anchored=True)
-    attempt: int
-    for attempt in range(4):
+
+    def attempt(n: int) -> bool:
         if on_home_feed(d):
             return True
-        if tab.exists(timeout=3):
-            try:
-                tab.click()
-                device.human_pause(1.5, 2.5)
-                if _wait_until(lambda: on_home_feed(d)):
-                    return True
-                log(f"open home feed attempt {attempt}: tapped Home tab but feed not found")
-            except Exception as e:  # the tab bar can be mid-transition between exists() and click()
-                log("WARN: home tab click failed, retrying:", repr(e))
-        else:
-            d.press("back")  # some other screen; step out and retry
-            device.human_pause(1, 2)
-    log("WARN: could not open Home feed (dump saved)")
-    diagnostics.dump_debug(d, "home_feed_open")
-    return False
+        if not tab.exists(timeout=3):
+            _step_out(d)  # some other screen
+            return False
+        try:
+            tab.click()
+            device.human_pause(1.5, 2.5)
+            if _wait_until(lambda: on_home_feed(d)):
+                return True
+            log(f"open home feed attempt {n}: tapped Home tab but feed not found")
+        except Exception as e:  # the tab bar can be mid-transition between exists() and click()
+            log("WARN: home tab click failed, retrying:", repr(e))
+        return False
+
+    return _navigate(d, attempt, "could not open Home feed", "home_feed_open")
 
 
 def on_target_feed(d: uidevice.Device) -> bool:
@@ -394,37 +411,36 @@ def open_own_following_list(d: uidevice.Device) -> bool:
     back in via the normal tab -> link path, which always starts the list at row 0."""
     _prepare_app(d)
     tab: uidevice.Selector = device.by_id(d, "profile_tab_id", anchored=True)
-    attempt: int
-    for attempt in range(4):
+
+    def attempt(n: int) -> bool:
         if _on_following_list(d):
             d.press("back")
             d.press("back")
             device.human_pause(2, 3)
-            continue
+            return False
         if not tab.exists(timeout=3):
-            d.press("back")  # some other screen (e.g. left inside the list from a prior attempt)
-            device.human_pause(1, 2)
-            continue
+            _step_out(d)  # some other screen (e.g. left inside the list from a prior attempt)
+            return False
         try:
             tab.click()
             device.human_pause(1.5, 2.5)
             diagnostics.capture_screen(d, "profile")
             link: uidevice.Selector = device.by_id(d, "following_link_id", anchored=True)
             if not link.exists(timeout=5):
-                log(f"open following list attempt {attempt}: following link not found on profile")
-                diagnostics.dump_debug(d, f"following_list_profile{attempt}")
+                log(f"open following list attempt {n}: following link not found on profile")
+                diagnostics.dump_debug(d, f"following_list_profile{n}")
                 d.press("back")
-                continue
+                return False
             link.click()
             device.human_pause(1.5, 2.5)
             if _on_following_list(d):
                 return True
-            log(f"open following list attempt {attempt}: list screen not detected after tap")
+            log(f"open following list attempt {n}: list screen not detected after tap")
         except Exception as e:  # a node can scroll/disappear between exists() and click()
             log("WARN: following-list navigation click failed, retrying:", repr(e))
-    log("WARN: could not open own Following list (dump saved)")
-    diagnostics.dump_debug(d, "following_list_open")
-    return False
+        return False
+
+    return _navigate(d, attempt, "could not open own Following list", "following_list_open")
 
 
 @versioned

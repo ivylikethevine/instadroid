@@ -18,6 +18,7 @@ from instadroid import (
     control,
     db,
     device,
+    diagnostics,
     navigation,
     ocr,
     parsing,
@@ -352,18 +353,8 @@ def test_startup_does_not_wait_when_the_last_run_is_old(con: sqlite3.Connection)
 
 
 @pytest.mark.usefixtures("poll_window")
-@pytest.mark.parametrize(
-    "error",
-    [
-        "DeviceNotReady('redroid still booting')",
-        "LaunchUiAutomationError('server quit')",
-        "AdbError('offline')",
-    ],
-)
-def test_startup_after_a_transient_failure_waits_only_for_the_first_retry(
-    con: sqlite3.Connection, error: str
-) -> None:
-    record_run_ago(con, 0.5, error=error)
+def test_startup_after_a_transient_failure_waits_only_for_the_first_retry(con: sqlite3.Connection) -> None:
+    record_run_ago(con, 0.5, error="DeviceNotReady('redroid still booting')", transient=True)
     assert 85 <= scrape._startup_wait_seconds(con) <= 90  # 2 minutes, minus the 30s already passed
 
 
@@ -496,6 +487,7 @@ def test_a_restriction_mid_run_stops_and_holds_without_dismissing_it(
     assert "following" not in d.history[d.history.index("older") :]  # its OK was never tapped
     assert (fast_offline / "debug" / "restricted_hierarchy.xml").exists()
     assert control.hold_reason() is not None
+    assert not db.last_run_transient(con)
     message: SqlValue = sqlrows.scalar(con.execute("SELECT message FROM alerts WHERE kind = 'restricted'"))
     assert isinstance(message, str) and message.startswith("leave the account alone for a day or more")
     assert pings == []  # a failed run sends no heartbeat
@@ -520,6 +512,20 @@ def test_a_successful_run_sends_a_heartbeat(
     out: str = capsys.readouterr().out
     assert "pinged heartbeat (https://hc.example/ping/uuid)" in out
     assert "heartbeat to https://hc.example/ping/uuid failed" in out and "secret" not in out
+
+
+def test_a_run_that_fails_transiently_is_recorded_as_such(monkeypatch: pytest.MonkeyPatch) -> None:
+    def not_ready() -> NoReturn:
+        raise device.DeviceNotReady("redroid still booting")
+
+    def no_logcat(error: str) -> None:
+        pass
+
+    monkeypatch.setattr(device, "connect_device", not_ready)
+    monkeypatch.setattr(diagnostics, "save_failure_logcat", no_logcat)
+    con: sqlite3.Connection = db.db_init()
+    assert isinstance(scrape.run_recorded(con)[1], device.DeviceNotReady)
+    assert db.last_run_transient(con)
 
 
 def test_run_recorded_survives_an_alert_bookkeeping_failure(

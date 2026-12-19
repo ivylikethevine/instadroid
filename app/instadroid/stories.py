@@ -117,9 +117,7 @@ def capture_story(d: uidevice.Device, item: parsing.StoryItem) -> CapturedStory 
         _step_back(d)
         return None
     xml: str = d.dump_hierarchy()
-    nodes: list[tuple[str, etree._Element]] = [
-        (n.get("resource-id") or "", n) for n in etree.fromstring(xml.encode()).iter("node")
-    ]
+    nodes: list[tuple[str, etree._Element]] = [(n.get("resource-id") or "", n) for n in parsing.nodes(xml)]
     # exists() can win a race against a fast auto-exit. Parsing here is milliseconds, off the device.
     if not any(id_matches(rid, SELECTORS["story_viewer_id"]) for rid, _ in nodes):
         log(f"WARN: story for {item['username']} closed before it could be read; dump saved")

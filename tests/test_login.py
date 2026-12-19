@@ -147,10 +147,8 @@ def test_login_raises_when_instagram_is_not_installed_and_auto_install_is_off(
         navigation.ensure_logged_in(_missing_ig())
 
 
-def test_login_trusts_pm_path_over_an_app_list_that_misses_instagram(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """app_list() saying "missing" alone must not trigger a reinstall over a live login."""
+def test_login_trusts_pm_path_over_an_app_list_that_misses_instagram(monkeypatch: pytest.MonkeyPatch) -> None:
+    """app_list() saying "missing" must not trigger a reinstall over a live login: `pm path` decides."""
     installs: list[str] = []
 
     def fake_install(d: FakeDevice) -> None:
@@ -160,7 +158,7 @@ def test_login_trusts_pm_path_over_an_app_list_that_misses_instagram(
     d: FakeDevice = _missing_ig()
     d.shell_replies = {f"pm path {IG_PKG}": f"package:/data/app/{IG_PKG}-1/base.apk"}
     navigation.ensure_logged_in(d)
-    assert installs == [] and "not reinstalling" in capsys.readouterr().out
+    assert installs == []
 
 
 def _apk_run(

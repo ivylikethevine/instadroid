@@ -67,12 +67,7 @@ def bounds_center(bounds: str | None) -> tuple[int, int] | None:
     b: tuple[int, int, int, int] | None
     if not (b := parse_bounds(bounds)):
         return None
-    x1: int
-    y1: int
-    x2: int
-    y2: int
-    x1, y1, x2, y2 = b
-    return (x1 + x2) // 2, (y1 + y2) // 2
+    return (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
 
 
 def bounds_bottom_right(bounds: str | None, inset: int = 10) -> tuple[int, int] | None:
@@ -81,12 +76,7 @@ def bounds_bottom_right(bounds: str | None, inset: int = 10) -> tuple[int, int] 
     b: tuple[int, int, int, int] | None
     if not (b := parse_bounds(bounds)):
         return None
-    x1: int
-    y1: int
-    x2: int
-    y2: int
-    x1, y1, x2, y2 = b
-    return max(x1, x2 - inset), max(y1, y2 - inset)
+    return max(b[0], b[2] - inset), max(b[1], b[3] - inset)
 
 
 def digest(data: str | bytes) -> str:
