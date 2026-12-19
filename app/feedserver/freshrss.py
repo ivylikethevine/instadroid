@@ -9,23 +9,15 @@ The URLs start with PUBLIC_URL when it is set, else with the loopback address th
 which a FreshRSS on this host's network (the compose service) reaches."""
 
 import sys
-from xml.etree.ElementTree import Element, SubElement, tostring
 
-from . import render, settings
-from .feeds import INSTAGRAM_HOME, category_outline, feed_outline
+from . import settings
+from .feeds import instagram_category, opml_document
 
 
 def category_file(base: str) -> bytes:
     """An OPML file of the one category that follows `base`/opml. FreshRSS skips a category without a
     feed: the stories feed is the one /opml lists whatever is stored."""
-    root: Element = Element("opml", version="2.0")
-    SubElement(SubElement(root, "head"), "title").text = "Instadroid"
-    category: Element = category_outline(base)
-    SubElement(root, "body").append(category)
-    category.append(
-        feed_outline("Instagram — Stories", render.feed_url(base, "/stories.xml"), INSTAGRAM_HOME)
-    )
-    return b'<?xml version="1.0" encoding="UTF-8"?>\n' + tostring(root, encoding="unicode").encode() + b"\n"
+    return opml_document([instagram_category(base, False, [], ungrouped=False)], created=False) + b"\n"
 
 
 def main() -> int:

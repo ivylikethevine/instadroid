@@ -75,17 +75,9 @@ def test_close_sheets_relaunches_if_back_leaves_the_app() -> None:
 
 
 def test_close_sheets_looks_once_when_nothing_is_open() -> None:
-    looks: list[str] = []
-
-    class Counting(FakeDevice):
-        def __call__(self, **kwargs: str | list[str]) -> FakeSelector:
-            if "descriptionMatches" in kwargs:
-                looks.append("sheet")
-            return super().__call__(**kwargs)
-
-    d: Counting = Counting({"following": following_screen()}, "following")
+    d: FakeDevice = FakeDevice({"following": following_screen()}, "following")
     assert navigation.close_sheets(d) is True
-    assert looks == ["sheet"] and d.presses == []
+    assert sum("descriptionMatches" in q for q in d.queries) == 1 and d.presses == []
 
 
 def test_close_sheets_reuses_the_last_look_at_a_false_positive_it_will_not_back_out_of() -> None:
@@ -96,7 +88,8 @@ def test_close_sheets_reuses_the_last_look_at_a_false_positive_it_will_not_back_
 
 
 def test_back_to_feed_relaunches_from_outside_the_app() -> None:
-    d: FakeDevice = feed_device(start="launcher", launch_screen="following")
+    d: FakeDevice = feed_device(start="launcher")
+    d.launch_screen = "following"
     assert navigation.back_to_feed(d) is True
 
 
@@ -159,11 +152,12 @@ def test_unknown_feed_mode_falls_back_to_chrono(
     assert "unknown FEED_MODE 'algorithmic'" in capsys.readouterr().out
 
 
-def test_scrape_once_stays_on_home_feed_when_feed_mode_is_home(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_scrape_once_stays_on_home_feed_when_feed_mode_is_home(
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(config, "FEED_MODE", "home")
     run_caps(monkeypatch, stories=0, scrolls=1)
     monkeypatch.setattr(config, "STOP_AFTER_SEEN", 1)
-    con: sqlite3.Connection = db.db_init()
     # Seed every card already-known so nothing new needs the share-sheet round trip -- this test
     # is about which feed scrape_once() navigates to, not about re-testing that flow.
     i: int
@@ -213,18 +207,16 @@ def test_scrape_following_list_returns_none_when_nothing_is_ever_parsed() -> Non
     assert navigation.scrape_following_list(d) is None
 
 
-def test_refresh_following_list_replaces_the_stored_list() -> None:
-    con: sqlite3.Connection = db.db_init()
+def test_refresh_following_list_replaces_the_stored_list(con: sqlite3.Connection) -> None:
     db.store_following(con, ["stale_unfollowed"], force=True)
     d: FakeDevice = feed_device_with_following([["alice", "bob"]], main_scroll={}, start="following")
 
     navigation.refresh_following_list(d, con)
 
-    assert set(sql_column(con.execute("SELECT username FROM following"))) == {"alice", "bob"}
+    assert db.following_set(con) == {"alice", "bob"}
 
 
-def test_refresh_following_list_keeps_the_existing_list_on_a_failed_scrape() -> None:
-    con: sqlite3.Connection = db.db_init()
+def test_refresh_following_list_keeps_the_existing_list_on_a_failed_scrape(con: sqlite3.Connection) -> None:
     db.store_following(con, ["good_data"], force=True)
     d: FakeDevice = feed_device_with_following(
         [[]], main_scroll={}, start="following"
@@ -232,21 +224,21 @@ def test_refresh_following_list_keeps_the_existing_list_on_a_failed_scrape() -> 
 
     navigation.refresh_following_list(d, con)
 
-    assert set(sql_column(con.execute("SELECT username FROM following"))) == {"good_data"}
+    assert db.following_set(con) == {"good_data"}
 
 
 def test_scrape_once_filters_posts_from_accounts_not_on_the_refreshed_following_list(
-    monkeypatch: pytest.MonkeyPatch,
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(config, "FOLLOWING_REFRESH_DAYS", 7)
     run_caps(monkeypatch, stories=0, slides=1, scrolls=2)
-    con: sqlite3.Connection = db.db_init()  # following table starts empty -> due for a refresh this run
+    # The following table starts empty: due for a refresh this run.
     # Only someone_nice is on the (about-to-be-scraped) Following list; other_user is not.
     d: FakeDevice = feed_device_with_following([["someone_nice"]], main_scroll={})
 
     stats: scrape.RunStats = scrape.scrape_once(d, con)
 
-    assert set(sql_column(con.execute("SELECT username FROM following"))) == {"someone_nice"}
+    assert db.following_set(con) == {"someone_nice"}
     assert stats["metrics"].get("filtered_posts", 0) >= 1
     posts: list[SqlValue] = sql_column(con.execute("SELECT username FROM posts"))
     assert "someone_nice" in posts
@@ -256,12 +248,11 @@ def test_scrape_once_filters_posts_from_accounts_not_on_the_refreshed_following_
 
 
 def test_scrape_once_holds_back_a_following_list_far_shorter_than_the_stored_one(
-    monkeypatch: pytest.MonkeyPatch,
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(config, "FOLLOWING_REFRESH_DAYS", 7)
     monkeypatch.setattr(config, "FOLLOWING_SHRINK_PERCENT", 50)
     run_caps(monkeypatch, stories=0, slides=1, scrolls=2)
-    con: sqlite3.Connection = db.db_init()
     con.executemany(
         "INSERT INTO following (username, updated_at) VALUES (?, '2020-01-01')",
         [("someone_nice",), ("other_user",), ("third",)],
@@ -271,7 +262,7 @@ def test_scrape_once_holds_back_a_following_list_far_shorter_than_the_stored_one
     stats: scrape.RunStats = scrape.scrape_once(d, con)
 
     assert "Following list refresh found 1 of 3 stored accounts" in (stats["metrics"].get("warning") or "")
-    assert set(sql_column(con.execute("SELECT username FROM following"))) == {
+    assert db.following_set(con) == {
         "someone_nice",
         "other_user",
         "third",
@@ -282,7 +273,7 @@ def test_scrape_once_holds_back_a_following_list_far_shorter_than_the_stored_one
 
 
 def test_scrape_once_does_not_filter_before_the_first_successful_refresh(
-    monkeypatch: pytest.MonkeyPatch,
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Enabled but never yet refreshed, and this run's own refresh attempt also finds nothing
     # (empty Following-list screen) -- an empty allowlist must mean "not initialized," not "filter
@@ -290,7 +281,6 @@ def test_scrape_once_does_not_filter_before_the_first_successful_refresh(
     monkeypatch.setattr(config, "FOLLOWING_REFRESH_DAYS", 7)
     run_caps(monkeypatch, stories=0, slides=1, scrolls=2)
     monkeypatch.setattr(config, "STOP_AFTER_SEEN", 1)
-    con: sqlite3.Connection = db.db_init()
     d: FakeDevice = feed_device_with_following([[]], main_scroll={})  # the refresh itself finds nothing
 
     stats: scrape.RunStats = scrape.scrape_once(d, con)
@@ -419,15 +409,16 @@ def test_open_own_following_list_retries_after_a_profile_tab_tap_that_fails(
     assert d.screen == "following_list"
 
 
-def test_refresh_following_list_leaves_the_stored_list_alone_when_navigation_fails() -> None:
-    con: sqlite3.Connection = db.db_init()
+def test_refresh_following_list_leaves_the_stored_list_alone_when_navigation_fails(
+    con: sqlite3.Connection,
+) -> None:
     db.store_following(con, ["good_data"], force=True)
     d: FakeDevice = feed_device_with_following([["alice"]], start="following")
     d.screens["profile"] = hierarchy(ACTION_BAR)  # never reaches the list
 
     navigation.refresh_following_list(d, con)
 
-    assert set(sql_column(con.execute("SELECT username FROM following"))) == {"good_data"}
+    assert db.following_set(con) == {"good_data"}
     assert "following_list" not in d.history
 
 

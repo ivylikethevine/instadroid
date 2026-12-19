@@ -4,10 +4,11 @@ import hmac
 import logging
 import re
 from base64 import b64decode
-from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from functools import lru_cache
 
 from fastapi import Request, Response
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import settings
 
@@ -33,7 +34,13 @@ def _redact_token(text: str) -> str:
 
 def media_sig(file: str) -> str:
     """HMAC of one media path under FEED_TOKEN: lets a reader load that file, and nothing else."""
-    return hmac.new(settings.FEED_TOKEN.encode(), f"media/{file}".encode(), "sha256").hexdigest()[:32]
+    return _sig(settings.FEED_TOKEN, file)
+
+
+@lru_cache(maxsize=4096)
+def _sig(token: str, file: str) -> str:
+    """media_sig's HMAC, kept: a feed build signs each cover and avatar several times over."""
+    return hmac.new(token.encode(), f"media/{file}".encode(), "sha256").hexdigest()[:32]
 
 
 def authorized(request: Request) -> bool:
@@ -68,15 +75,30 @@ def cross_site(request: Request) -> bool:
     return origin.rstrip("/") not in own
 
 
-async def require_token(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
-    """The HTTP middleware: refuse cross-site writes, then anything unauthorized."""
+def refusal(request: Request) -> Response | None:
+    """The answer to a cross-site write or an unauthorized request, or None to let it through."""
     if cross_site(request):
         return Response("cross-site request refused\n", status_code=403, media_type="text/plain")
     if authorized(request):
-        return await call_next(request)
+        return None
     return Response(
         "authentication required\n",
         status_code=401,
         media_type="text/plain",
         headers={"WWW-Authenticate": 'Basic realm="instadroid"'},
     )
+
+
+class RequireToken:
+    """The middleware, as plain ASGI so a request it lets through (a /media file's body included) goes
+    straight to the app: refuse cross-site writes, then anything unauthorized."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app: ASGIApp = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        answer: Response | None = refusal(Request(scope)) if scope["type"] == "http" else None
+        if answer is None:
+            await self.app(scope, receive, send)
+        else:
+            await answer(scope, receive, send)

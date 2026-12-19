@@ -1,85 +1,40 @@
+"""A run that meets empty screens, device failures and repeated failures: when it reopens the feed, stops,
+retries or backs off."""
+
 import sqlite3
-from dataclasses import dataclass, field
-from pathlib import Path
 
 import adbutils
 import pytest
-from instadroid import config, db, device, diagnostics, navigation, scrape, stories
-from instadroid.uidevice import Device
+from instadroid import config, db, device, scrape
 from uiautomator2.exceptions import HTTPError, LaunchUiAutomationError, UiObjectNotFoundError
 
+from tests.deviceflows import feed_device, following_screen, run_caps
 from tests.fakedevice import FakeDevice
-from tests.support import record_drift_baseline
+from tests.support import dump_stems, record_drift_baseline
 
-# A feed list with nothing identifiable in it: parse_hierarchy() returns [] for this.
-EMPTY_XML: str = '<hierarchy><node resource-id="android:id/list" bounds="[0,0][1080,2340]" /></hierarchy>'
-
-
-@pytest.fixture
-def con(con: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> sqlite3.Connection:
-    monkeypatch.setattr(config, "DEBUG_DIR", tmp_path / "debug")
-    return con
+pytestmark: pytest.MarkDecorator = pytest.mark.usefixtures("fast_offline")
 
 
-class EmptyFeedDevice(FakeDevice):
-    """Every dump is the empty feed list, however the scraper navigates."""
-
-    def __init__(self) -> None:
-        super().__init__({"feed": EMPTY_XML}, "feed")
-        self.dumps = 0
-
-    def dump_hierarchy(self) -> str:
-        self.dumps += 1
-        return EMPTY_XML
-
-
-@dataclass
-class OfflineCalls:
-    open_feed: int = 0
-    dumps: list[str] = field(default_factory=list[str])
-    scrolls: int = 0
-
-
-@pytest.fixture
-def offline_scrape(monkeypatch: pytest.MonkeyPatch) -> OfflineCalls:
-    """Stub out everything in scrape_once() that navigates, so only the scroll loop runs."""
-    calls: OfflineCalls = OfflineCalls()
-
-    def open_feed(d: Device) -> None:
-        calls.open_feed += 1
-
-    def scrape_stories(d: Device, con: sqlite3.Connection) -> int:
-        return 0
-
-    def scroll(d: Device) -> None:
-        calls.scrolls += 1
-
-    def human_pause(lo: float = 1.0, hi: float = 3.0) -> None:
-        pass
-
-    def dump_debug(d: Device, name: str, xml: str | None = None) -> None:
-        calls.dumps.append(name)
-
-    monkeypatch.setattr(navigation, "open_following_feed", open_feed)
-    monkeypatch.setattr(stories, "scrape_stories", scrape_stories)
-    monkeypatch.setattr(device, "human_scroll", scroll)
-    monkeypatch.setattr(device, "human_pause", human_pause)
-    monkeypatch.setattr(diagnostics, "dump_debug", dump_debug)
-    return calls
+def empty_feed_device() -> FakeDevice:
+    """feed_device() whose Following feed shows no cards, however far it scrolls."""
+    d: FakeDevice = feed_device()
+    d.screens["following"] = following_screen(cards=[])
+    d.scroll = {}
+    return d
 
 
 def test_empty_screens_reopen_the_feed_once_then_stop_the_run(
-    con: sqlite3.Connection, offline_scrape: OfflineCalls, monkeypatch: pytest.MonkeyPatch
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(config, "MAX_SCROLLS", 25)
+    run_caps(monkeypatch, stories=0, scrolls=25)
     monkeypatch.setattr(config, "EMPTY_SCREEN_LIMIT", 3)
-    d: EmptyFeedDevice = EmptyFeedDevice()
+    d: FakeDevice = empty_feed_device()
 
     stats: scrape.RunStats = scrape.scrape_once(d, con)
 
-    assert d.dumps == 6  # 3 empty screens, reopen, 3 more, stop — not all 25
-    assert offline_scrape.open_feed == 2  # the initial open plus exactly one reopen
-    assert offline_scrape.dumps == ["last", "empty_feed0", "empty_feed1"]
+    assert len(d.swipes) == 4  # 3 empty screens, reopen, 3 more, stop — not all 25
+    assert d.history.count("menu") == 3  # the run's two opens (as below) plus exactly one reopen
+    assert dump_stems(config.DEBUG_DIR) == ["empty_feed0", "empty_feed1", "last"]
     warning: str | None = stats["metrics"].get("warning")
     assert warning is not None
     assert "reopened the feed" in warning
@@ -87,43 +42,28 @@ def test_empty_screens_reopen_the_feed_once_then_stop_the_run(
     assert d.presses[-1] == "home"  # still leaves the app in a natural state
 
 
-def test_empty_screen_guard_can_be_disabled(
-    con: sqlite3.Connection, offline_scrape: OfflineCalls, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(config, "MAX_SCROLLS", 5)
+def test_empty_screen_guard_can_be_disabled(con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_caps(monkeypatch, stories=0, scrolls=5)
     monkeypatch.setattr(config, "EMPTY_SCREEN_LIMIT", 0)
-    d: EmptyFeedDevice = EmptyFeedDevice()
-
-    stats: scrape.RunStats = scrape.scrape_once(d, con)
-
-    assert d.dumps == 5
-    assert offline_scrape.open_feed == 1
-    assert stats["metrics"].get("warning") is None
-
-
-@pytest.mark.usefixtures("offline_scrape")
-def test_scrape_stats_report_cards_per_screen_and_shares(
-    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(config, "MAX_SCROLLS", 3)
-    monkeypatch.setattr(config, "EMPTY_SCREEN_LIMIT", 0)
-    d: EmptyFeedDevice = EmptyFeedDevice()
+    d: FakeDevice = empty_feed_device()
 
     metrics: db.RunMetrics = scrape.scrape_once(d, con)["metrics"]
 
+    assert len(d.swipes) == 5
+    assert d.history.count("menu") == 2  # no reopen
+    assert metrics.get("warning") is None
     assert metrics.get("cards_per_screen") == 0.0
     assert metrics.get("share_captioned") == 0.0
     assert metrics.get("share_complete") == 0.0
 
 
-@pytest.mark.usefixtures("offline_scrape")
 def test_scrape_once_flags_selector_drift_against_seeded_baseline(
     con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(config, "MAX_SCROLLS", 3)
+    run_caps(monkeypatch, stories=0, scrolls=3)
     monkeypatch.setattr(config, "EMPTY_SCREEN_LIMIT", 0)
     record_drift_baseline(con)
-    d: EmptyFeedDevice = EmptyFeedDevice()  # every dump parses 0 cards — a stand-in for selectors gone stale
+    d: FakeDevice = empty_feed_device()  # every dump parses 0 cards — a stand-in for selectors gone stale
 
     warning: str | None = scrape.scrape_once(d, con)["metrics"].get("warning")
     assert warning is not None and "selector drift?" in warning
@@ -155,13 +95,8 @@ def test_challenges_and_logic_errors_are_not_transient(exc: BaseException) -> No
     assert not device.is_transient(exc)
 
 
-def test_transient_failures_retry_on_the_short_schedule_then_fall_back_to_polling(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(config, "TIME_DISTRIBUTION", "uniform")
-    monkeypatch.setattr(config, "RETRY_DELAYS_MINUTES", [2.0, 5.0])
-    monkeypatch.setattr(config, "POLL_MIN_H", 2.5)
-    monkeypatch.setattr(config, "POLL_MAX_H", 4.5)
+@pytest.mark.usefixtures("poll_window")
+def test_transient_failures_retry_on_the_short_schedule_then_fall_back_to_polling() -> None:
     err: adbutils.AdbError = adbutils.AdbError("offline")
 
     attempt: int
@@ -171,7 +106,7 @@ def test_transient_failures_retry_on_the_short_schedule_then_fall_back_to_pollin
     seconds, attempt = scrape.next_sleep_seconds(err, attempt)
     assert attempt == 2 and 5 * 60 <= seconds <= 7.5 * 60
     seconds, attempt = scrape.next_sleep_seconds(err, attempt)  # retries exhausted
-    assert attempt == 0 and 2.5 * 3600 <= seconds <= 4.5 * 3600
+    assert attempt == 0 and seconds == 3 * 3600
 
 
 @pytest.mark.parametrize("exc", [None, RuntimeError("Instagram wants a human: 'Enter the code' screen")])

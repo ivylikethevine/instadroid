@@ -7,7 +7,6 @@ time, mid-run included. scripts/diagnose.sh is the host-side counterpart, which 
 host's kernel log; this runs inside the app container."""
 
 import sqlite3
-from collections.abc import Callable
 from datetime import UTC, datetime
 
 from shared import sqlrows
@@ -15,9 +14,6 @@ from shared.errors import short_error
 from shared.runs import run_result, run_seconds
 
 from . import adbcli, alerts, config, control, db, device, diagnostics, scrape, versioning
-
-# Runs `adb -s ADB_ADDR <args>`, returns stdout or None on failure.
-type Adb = Callable[[list[str]], str | None]
 
 
 def _duration(run: sqlite3.Row) -> str:
@@ -93,16 +89,18 @@ DEVICE_QUERY: str = "; ".join(
 )
 
 
-def _device_section(adb: Adb) -> list[str]:
+def _device_section() -> list[str]:
     lines: list[str] = ["== device =="]
-    state: str | None = adb(["get-state"])
+    state: str | None = adbcli.adb_run(["get-state"])
     if state is None or state.strip() != "device":
         return [
             *lines,
             f"adb can't reach {config.ADB_ADDR} ({(state or 'no answer').strip()}): redroid still booting,"
             " or crashed before adb came up (scripts/diagnose.sh reads the host dmesg for that)",
         ]
-    answers: list[str] = [a.strip() for a in (adb(["shell", DEVICE_QUERY]) or "").split(DEVICE_ANSWER_END)]
+    answers: list[str] = [
+        a.strip() for a in (adbcli.adb_run(["shell", DEVICE_QUERY]) or "").split(DEVICE_ANSWER_END)
+    ]
     booted: str
     release: str
     product: str
@@ -124,9 +122,9 @@ def _device_section(adb: Adb) -> list[str]:
     return lines
 
 
-def _logcat_section(adb: Adb) -> list[str]:
+def _logcat_section() -> list[str]:
     lines: list[str] = ["== logcat crash signatures =="]
-    text: str | None = adb(["logcat", "-d", "-v", "threadtime"])
+    text: str | None = adbcli.adb_run(["logcat", "-d", "-v", "threadtime"])
     if not text:
         return [*lines, "could not read logcat"]
     found: dict[str, str] = diagnostics.signatures_in(text)
@@ -135,15 +133,15 @@ def _logcat_section(adb: Adb) -> list[str]:
     return lines + [f"{text.count(sig)}x {sig!r}\n   fix: {fix}" for sig, fix in found.items()]
 
 
-def report(con: sqlite3.Connection, adb: Adb = adbcli.adb_run, now: datetime | None = None) -> str:
-    """The whole report as text; `adb` is swapped out by the tests."""
+def report(con: sqlite3.Connection, now: datetime | None = None) -> str:
+    """The whole report as text."""
     at: datetime = now or datetime.now(UTC)
     sections: list[list[str]] = [
         [f"instadroid doctor  {at.isoformat(timespec='seconds')}  profile={versioning.PROFILE.name}"],
         _control_section(con),
         _runs_section(con, at),
-        _device_section(adb),
-        _logcat_section(adb),
+        _device_section(),
+        _logcat_section(),
         ["scrub usernames and captions before pasting this anywhere public (docs/SUPPORT.md)"],
     ]
     return "\n".join("\n".join(s) for s in sections) + "\n"

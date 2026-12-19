@@ -1,19 +1,19 @@
 """One scrape run (scrape_once) and the long-running poll loop (main)."""
 
-import re
 import sqlite3
 import urllib.request
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import Enum, auto
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from lxml import etree
 from shared import env, sqlrows
-from shared.timestamps import next_allowed, parse_iso, window_starts
+from shared.control import minutes_since_last_run
+from shared.runs import day_starts
+from shared.timestamps import next_allowed
 
 from . import (
     alerts,
@@ -25,7 +25,6 @@ from . import (
     db,
     device,
     diagnostics,
-    install,
     navigation,
     ocr,
     parsing,
@@ -38,7 +37,7 @@ from . import (
 from .common import log
 
 
-def _startup_wait_seconds(con: sqlite3.Connection, now: datetime | None = None) -> float:
+def startup_wait_seconds(con: sqlite3.Connection, now: datetime | None = None) -> float:
     """Seconds to wait before the first scrape after the process starts: whatever's left of the
     interval since the last recorded run finished. That interval is the first RETRY_DELAYS_MINUTES
     entry if the last run failed transiently (the retry it would have had), otherwise a normally
@@ -49,24 +48,15 @@ def _startup_wait_seconds(con: sqlite3.Connection, now: datetime | None = None) 
     become a scrape loop."""
     if config.SCRAPE_ON_STARTUP:
         return 0.0
-    try:
-        row: sqlite3.Row | None = sqlrows.fetch_one(
-            con.execute("SELECT finished_at, error FROM runs ORDER BY id DESC LIMIT 1")
-        )
-    except sqlite3.Error:
+    since: float | None = minutes_since_last_run(con, now)
+    if since is None:
         return 0.0
-    if not row:
-        return 0.0
-    finished: datetime | None = parse_iso(sqlrows.cell(row, 0))
-    if finished is None:
-        return 0.0
-    error: str = sqlrows.cell_str(row, 1) or ""
-    if error and config.RETRY_DELAYS_MINUTES and error.split("(", 1)[0] in device.transient_error_names():
-        interval: float = config.RETRY_DELAYS_MINUTES[0] * 60
+    interval: float
+    if config.RETRY_DELAYS_MINUTES and db.last_run_transient(con):
+        interval = config.RETRY_DELAYS_MINUTES[0] * 60
     else:
         interval = poll_interval_seconds(db.consecutive_failures(con))
-    elapsed: float = ((now or datetime.now(UTC)) - finished).total_seconds()
-    return max(0.0, interval - elapsed)
+    return max(0.0, interval - since * 60)
 
 
 def budget_wait_seconds(con: sqlite3.Connection, now: datetime | None = None) -> float:
@@ -77,13 +67,7 @@ def budget_wait_seconds(con: sqlite3.Connection, now: datetime | None = None) ->
     if config.MAX_RUNS_PER_DAY <= 0:
         return 0.0
     at: datetime = now or datetime.now(UTC)
-    rows: list[sqlite3.Row] = sqlrows.fetch_all(
-        con.execute(
-            "SELECT started_at FROM runs WHERE started_at >= ? ORDER BY id",
-            ((at - timedelta(days=1)).isoformat(),),
-        )
-    )
-    starts: list[datetime] = window_starts((sqlrows.cell(r, 0) for r in rows), at)
+    starts: list[datetime] = day_starts(con, at)
     if len(starts) < config.MAX_RUNS_PER_DAY:
         return 0.0
     return max(0.0, (next_allowed(starts, config.MAX_RUNS_PER_DAY) - at).total_seconds()) + 1
@@ -135,18 +119,15 @@ class _CardResult(Enum):
 
 @dataclass
 class _FeedRun:
-    """What one run carries from screen to screen of the feed."""
+    """What one run carries from screen to screen of the feed. Its warnings are common.warn()'s."""
 
     ig_version: str | None
     followed: set[str] | None  # the followed-accounts allowlist; None filters nothing
-    warnings: list[str]
     backfills_left: int
     new: int = 0
     seen_streak: int = 0
     this_run: set[str] = field(default_factory=set[str])  # hashes of the cards already handled
-    link_failures: dict[str, int] = field(
-        default_factory=dict[str, int]
-    )  # hash -> failed share-sheet attempts
+    link_failures: Counter[str] = field(default_factory=Counter[str])  # failed share-sheet attempts by hash
     fail_reasons: Counter[str] = field(default_factory=Counter[str])  # failed permalink fetches by reason
     accounts_seen: set[str] = field(default_factory=set[str])  # usernames already upserted this run
     avatars_checked: set[str] = field(default_factory=set[str])  # usernames whose avatar was considered
@@ -188,7 +169,7 @@ def _refresh_request(entry: str) -> urllib.request.Request:
     return common.web_request(url, method)
 
 
-def _ping_readers(new_posts: int, new_stories: int) -> str | None:
+def ping_readers(new_posts: int, new_stories: int) -> str | None:
     """Request each READER_REFRESH_URLS entry after a run that stored something new, so the readers
     fetch immediately instead of waiting out their own poll intervals. No-op when none is set or nothing
     new was stored. Best-effort like device.force_stop(): returns the failures as one short error string
@@ -258,19 +239,18 @@ def _store_post(
     if p["caption_truncated"]:
         p["caption"] = capture.expand_caption(d, p)
     expanded: str = parsing.post_id(p)
-    parsed: tuple[datetime, int] | None = parsing.parse_posted_at(
-        p["posted_date"], datetime.now(UTC), env.zone(config.DEVICE_TIMEZONE)
-    )
     posted_at: datetime | None
     precision: int | None
-    posted_at, precision = parsed if parsed else (None, None)
+    posted_at, precision = parsing.posted_at_or_none(
+        p["posted_date"], datetime.now(UTC), env.zone(config.DEVICE_TIMEZONE)
+    )
     now: datetime = datetime.now(UTC)
     row: db.PostRow = {
         "id": pid,
         "username": p["username"],
         "kind": p["kind"],
         "posted_date": p["posted_date"],
-        "caption": p["caption"] or p["alt"],
+        "caption": parsing.shown_text(p),
         "media_file": media,
         "scraped_at": now.isoformat(),
         "hash": h,
@@ -284,16 +264,14 @@ def _store_post(
     dup: sqlite3.Row | None
     if dup := db.find_duplicate(con, p["username"], posted_at, precision, row["caption"]):
         merged: db.StoredPost
-        media_to_drop: str | None
-        merged, media_to_drop = db.merged_fields(dup, row, now)
+        merged, _ = db.merged_fields(dup, row, now)
         db.write_merged(con, sqlrows.must_str(dup, "id"), merged)
         con.commit()
-        # The stored cover wins, so this capture's extra slides are redundant too.
-        retention.discard_media(media_to_drop, *extra_media)
+        # The stored cover wins, so this capture's crops are left for the end of the run's orphan sweep
+        # (retention.prune_old_posts()), as is any crop not stored.
         log(f"merged duplicate: {p['username']} -> {merged['id']}")
         return "merged"
     if p["headless"] and posted_at is None and not url:
-        retention.discard_media(media, *extra_media)
         log(f"skipped {p['username']}'s header-less card: no date and no permalink to identify it by")
         return "skipped"
     if media and pid != h:  # crops were saved under the hash; name them after the permalink
@@ -318,24 +296,10 @@ def _find_stored(con: sqlite3.Connection, p: parsing.Post, h: str) -> sqlite3.Ro
     )
     if row or p["posted_date"]:
         return row
-    row = db.find_duplicate(con, p["username"], None, None, p["caption"] or p["alt"])
+    row = db.find_duplicate(con, p["username"], None, None, parsing.shown_text(p))
     if row:
         db.remember_hash(con, sqlrows.must_str(row, "id"), h)
     return row
-
-
-_SHARED_HEADER: re.Pattern[str] = re.compile(r"^([\w.]+) and (?:([\w.]+)|\d+ others?)$")
-
-
-def _shared_post(xml: str, owner: str, username: str) -> bool:
-    """Whether a card on this screen is headed by both accounts ("a and b"), or by one of them and
-    others it doesn't name: a post they share, which either may head, not one account renamed."""
-    n: etree._Element
-    for n in etree.fromstring(xml.encode()).iter("node"):
-        m: re.Match[str] | None = _SHARED_HEADER.match(n.get("text") or n.get("content-desc") or "")
-        if m and {m.group(1), m.group(2) or m.group(1)} <= {owner, username}:
-            return True
-    return False
 
 
 def _needs_permalink(stored: sqlite3.Row) -> bool:
@@ -352,7 +316,7 @@ def _stored_under(con: sqlite3.Connection, url: str, p: parsing.Post) -> bool:
     return (
         row is not None
         and sqlrows.cell(row, "username") == p["username"]
-        and parsing.same_caption(sqlrows.cell_str(row, "caption"), p["caption"] or p["alt"])
+        and parsing.same_caption(sqlrows.cell_str(row, "caption"), parsing.shown_text(p))
     )
 
 
@@ -448,7 +412,7 @@ def _note_screen(d: uidevice.Device, run: _FeedRun, xml: str) -> list[parsing.Po
     raw_posts: list[parsing.Post] = parsing.parse_hierarchy(xml)
     run.stat_dumps += 1
     run.stat_cards += len(raw_posts)
-    run.stat_captioned += sum(1 for p in raw_posts if not parsing.is_weak_caption(p["caption"] or p["alt"]))
+    run.stat_captioned += sum(1 for p in raw_posts if not parsing.is_weak_caption(parsing.shown_text(p)))
     run.stat_complete += sum(1 for p in raw_posts if p["complete"])
     posts: list[parsing.Post] = raw_posts
     if run.followed is not None:
@@ -468,11 +432,15 @@ def _reopen_after_empty_screens(d: uidevice.Device, run: _FeedRun, xml: str) -> 
     run, if that didn't help either."""
     diagnostics.dump_debug(d, f"empty_feed{int(run.feed_reopened)}", xml=xml)
     if run.feed_reopened:
-        log(f"{run.empty_streak} empty screens again after reopening the feed; stopping (dump saved)")
-        run.warnings.append(f"stopped early: {run.empty_streak} empty screens in a row after reopening")
+        common.warn(
+            f"stopped early: {run.empty_streak} empty screens in a row after reopening",
+            f"{run.empty_streak} empty screens again after reopening the feed; stopping (dump saved)",
+        )
         return False
-    log(f"{run.empty_streak} empty screens in a row; reopening the feed (dump saved)")
-    run.warnings.append(f"reopened the feed after {run.empty_streak} empty screens in a row")
+    common.warn(
+        f"reopened the feed after {run.empty_streak} empty screens in a row",
+        f"{run.empty_streak} empty screens in a row; reopening the feed (dump saved)",
+    )
     run.feed_reopened, run.empty_streak = True, 0
     navigation.open_target_feed(d)
     return True
@@ -481,24 +449,26 @@ def _reopen_after_empty_screens(d: uidevice.Device, run: _FeedRun, xml: str) -> 
 def _note_accounts(
     d: uidevice.Device, con: sqlite3.Connection, run: _FeedRun, posts: list[parsing.Post]
 ) -> None:
-    """Upsert each account on screen once a run, and capture an avatar that's due."""
+    """Upsert each account on screen once a run, and capture the avatars that are due, from one
+    screenshot of the screen."""
     p: parsing.Post
-    for p in posts:
-        u: str = p["username"]
-        if not u:
-            continue
-        if u not in run.accounts_seen:
-            run.accounts_seen.add(u)
-            db.upsert_account(con, u)
-        # Only mark an avatar "checked" once a header is actually on screen for this account —
-        # the header-less top card (its header already scrolled off) would otherwise block a
-        # retry for the rest of the run even though its avatar was never actually captured.
-        if u not in run.avatars_checked and p["header_bounds"]:
-            run.avatars_checked.add(u)
-            if db.needs_avatar_refresh(con, u):
-                avatar: str | None = capture.capture_avatar(d, p["header_bounds"], u)
-                if avatar:
-                    db.upsert_account(con, u, avatar)
+    with capture.one_screenshot():
+        for p in posts:
+            u: str = p["username"]
+            if not u:
+                continue
+            if u not in run.accounts_seen:
+                run.accounts_seen.add(u)
+                db.upsert_account(con, u)
+            # Only mark an avatar "checked" once a header is actually on screen for this account —
+            # the header-less top card (its header already scrolled off) would otherwise block a
+            # retry for the rest of the run even though its avatar was never actually captured.
+            if u not in run.avatars_checked and p["header_bounds"]:
+                run.avatars_checked.add(u)
+                if db.needs_avatar_refresh(con, u):
+                    avatar: str | None = capture.capture_avatar(d, p["header_bounds"], u)
+                    if avatar:
+                        db.upsert_account(con, u, avatar)
 
 
 def _check_permalink(
@@ -514,13 +484,11 @@ def _check_permalink(
     if owner and owner != p["username"] and not capture.link_was_certain():
         log(f"WARN: permalink {pid} belongs to {owner}, not {p['username']}; stale clipboard, dropping it")
         return "stale"
-    if owner and owner != p["username"] and not _shared_post(xml, owner, p["username"]):
+    if owner and owner != p["username"] and not parsing.shared_post(xml, owner, p["username"]):
         # The link is this card's, and the post under it is another account's: a rename.
         db.note_rename_candidate(con, owner, p["username"], pid)
         note: str = f"{owner} now posts as {p['username']}? `scraper.py rename {owner} {p['username']}` moves its history"
-        log(f"WARN: {note} (seen on {pid})")
-        if note not in run.warnings:
-            run.warnings.append(note)
+        common.warn(note, f"WARN: {note} (seen on {pid})")  # kept once, however many posts show it
     run.seen_streak += 1  # same post, under a caption form (or an edit) not stored yet
     db.remember_hash(con, pid, h)
     return "stored"
@@ -555,20 +523,17 @@ def _handle_card(
         diagnostics.dump_debug(d, "no_media_node", xml=xml)
     extra_media: list[str] = capture.capture_carousel(d, p, h) if media and p["kind"] == "carousel" else []
     url: str | None = _fetch_permalink(d, con, h, run.fail_reasons, p)
-    if not url and run.link_failures.get(h, 0) < config.PERMALINK_RETRIES:
+    if not url and run.link_failures[h] < config.PERMALINK_RETRIES:
         # The sheet sometimes fails to open; try again on a later screen.
-        run.link_failures[h] = run.link_failures.get(h, 0) + 1
-        retention.discard_media(media, *extra_media)
+        run.link_failures[h] += 1
         return _CardResult.REDUMP
-    run.this_run.add(h)
-    if _reopen_feed_if_left(d):
-        run.this_run.discard(h)  # let the card be handled again where it appears
+    if not _reopen_feed_if_left(d):  # else let the card be handled again where it appears
+        run.this_run.add(h)
     pid: str = capture.permalink_code(url) if url else h
     link: _LinkCheck = _check_permalink(con, run, p, h, pid, xml) if url else "free"
     if link == "stale":
         url, pid = None, h
     elif link == "stored":
-        retention.discard_media(media, *extra_media)
         return _CardResult.REDUMP
     run.seen_streak = 0
     outcome: StoreResult = _store_post(d, con, p, h, pid, url, media, extra_media, run.ig_version)
@@ -591,8 +556,7 @@ def _walk_feed(
     while run.screens < config.MAX_SCROLLS:
         reason: str | None
         if reason := _stop_reason(guard, clock):
-            log(f"WARN: {reason}; stopping the run early")
-            run.warnings.append(f"stopped early: {reason}")
+            common.warn(f"stopped early: {reason}", f"WARN: {reason}; stopping the run early")
             break
         xml: str = d.dump_hierarchy()
         navigation.check_restricted(d, xml)
@@ -631,8 +595,7 @@ def _finish_run(
                 f"renamed {old_name} to {new_name}: {db.rename_account(con, old_name, new_name)} post(s) moved"
                 " (the Following list has the new name and not the old)"
             )
-            log(applied)
-            run.warnings.append(applied)
+            common.warn(applied, applied)
     if new_stories:  # after the posts, so a post shared to a story minutes earlier is already stored
         new_stories -= reshare.drop_reshared_stories(con, stories_from)
     retention.prune_old_posts(con)
@@ -641,34 +604,39 @@ def _finish_run(
     try:  # before the pings, so a reader's fetch already has the text
         ocr.read_stories(con)
     except (OSError, sqlite3.Error) as e:  # optional text must never fail the scrape
-        log("WARN: story OCR failed:", repr(e))
-        run.warnings.append(f"story OCR failed: {e}")
+        common.warn(f"story OCR failed: {e}", f"WARN: story OCR failed: {e!r}")
     try:
         backup.backup_database(con)
     except (OSError, sqlite3.Error) as e:  # a full or read-only backup disk mustn't fail the scrape
-        log("WARN: database backup failed:", repr(e))
-        run.warnings.append(f"database backup failed: {e}")
+        common.warn(f"database backup failed: {e}", f"WARN: database backup failed: {e!r}")
     # Leave the app in a natural state (scrape_once() force-stops it right after)
     d.press("home")
     push_error: str | None
-    if push_error := _ping_readers(run.new, new_stories):
-        run.warnings.append(push_error)
+    if push_error := ping_readers(run.new, new_stories):
+        common.warn(push_error, "")  # send_best_effort() logged it
     if versioning.PROFILE_WARNING:  # read at the end: an auto-install mid-run re-resolves the profile
-        run.warnings.append(versioning.PROFILE_WARNING)
+        common.warn(versioning.PROFILE_WARNING, "")
     cards_per_screen: float = run.stat_cards / run.stat_dumps if run.stat_dumps else 0.0
     share_captioned: float = run.stat_captioned / run.stat_cards if run.stat_cards else 0.0
     share_complete: float = run.stat_complete / run.stat_cards if run.stat_cards else 0.0
     drift_warning: str | None
-    if drift_warning := db.check_selector_drift(con, cards_per_screen, share_captioned, share_complete):
-        log(f"WARN: {drift_warning}")
-        run.warnings.append(drift_warning)
+    if drift_warning := db.check_selector_drift(
+        con,
+        cards_per_screen,
+        share_captioned,
+        share_complete,
+        baseline_runs=config.SELECTOR_DRIFT_BASELINE_RUNS,
+        min_runs=config.SELECTOR_DRIFT_MIN_RUNS,
+        threshold=config.SELECTOR_DRIFT_THRESHOLD,
+    ):
+        common.warn(drift_warning)
     return {
         "new": run.new,
         "metrics": {
             "new_stories": new_stories,
             "link_sheet_failures": run.fail_reasons["sheet"],
             "link_clipboard_failures": run.fail_reasons["clipboard"],
-            "warning": "; ".join(run.warnings) or None,
+            "warning": "; ".join(common.take_warnings()) or None,
             "filtered_posts": run.filtered_posts,
             "cards_per_screen": cards_per_screen,
             "share_captioned": share_captioned,
@@ -682,31 +650,29 @@ def _scrape_feed(
 ) -> RunStats:
     config.DEBUG_DIR.mkdir(parents=True, exist_ok=True)
     capture.reset_last_url(d)
-    install.take_warnings()  # a run that failed after an update leaves its warning behind
+    common.take_warnings()  # a run that failed part way leaves its warnings behind
     navigation.open_target_feed(d)
     # Read after opening the feed, not from run_recorded()'s snapshot: opening it can install Instagram
     # (ensure_logged_in's auto-install), which re-reads the version and would leave the snapshot's
     # stale or empty.
     ig_version: str | None = device.instagram_version(d)
-    warnings: list[str] = [*install.take_warnings()]  # an update while opening the feed
     held: str | None
-    if config.FOLLOWING_REFRESH_DAYS and db.needs_following_refresh(con):
-        try:
-            if held := navigation.refresh_following_list(d, con):
-                warnings.append(held)
-        except Exception as e:  # a profile/list-navigation surprise must not sink the whole run
-            log("WARN: following-list refresh failed, continuing with the existing list:", repr(e))
-        navigation.open_target_feed(d)  # back onto the feed screen the post loop expects
     followed: set[str] | None = None
     if config.FOLLOWING_REFRESH_DAYS:
+        if db.needs_following_refresh(con):
+            try:
+                if held := navigation.refresh_following_list(d, con):
+                    common.warn(held, "")  # refresh_following_list() logged it
+            except Exception as e:  # a profile/list-navigation surprise must not sink the whole run
+                log("WARN: following-list refresh failed, continuing with the existing list:", repr(e))
+            navigation.open_target_feed(d)  # back onto the feed screen the post loop expects
         # empty/never-refreshed means "not initialized yet" -> filter nothing
         followed = db.following_set(con) or None
     new_stories: int = 0
     stories_from: str = datetime.now(UTC).isoformat()
     reason: str | None
     if reason := _stop_reason(guard, clock):
-        log(f"WARN: {reason}; skipping stories")
-        warnings.append(f"skipped stories: {reason}")
+        common.warn(f"skipped stories: {reason}", f"WARN: {reason}; skipping stories")
     else:
         try:
             new_stories = stories.scrape_stories(d, con)
@@ -715,7 +681,7 @@ def _scrape_feed(
             navigation.open_target_feed(d)  # best-effort recovery back onto the screen the post loop expects
     if new_stories:
         log(f"stories: {new_stories} new")
-    run: _FeedRun = _FeedRun(ig_version, followed, warnings, config.PERMALINK_BACKFILL_PER_RUN)
+    run: _FeedRun = _FeedRun(ig_version, followed, config.PERMALINK_BACKFILL_PER_RUN)
     _walk_feed(d, con, guard, clock, run)
     return _finish_run(d, con, run, new_stories, stories_from)
 
@@ -745,6 +711,8 @@ def run_recorded(con: sqlite3.Connection) -> tuple[RunStats | None, Exception | 
     new_posts: int
     metrics: db.RunMetrics
     new_posts, metrics = (stats["new"], stats["metrics"]) if stats is not None else (0, db.RunMetrics())
+    if exc is not None:
+        metrics["transient"] = device.is_transient(exc)
     db.record_run(con, started_at, datetime.now(UTC).isoformat(), new_posts, error, snapshot, **metrics)
     if error is None:
         _ping_heartbeat()
@@ -767,7 +735,7 @@ def _poll_loop(con: sqlite3.Connection) -> None:
     attempt: int = 0  # consecutive transient-failure retries so far
     failures: int = db.consecutive_failures(con)  # failed runs in a row, restarts included
     wait: float
-    if wait := _startup_wait_seconds(con):
+    if wait := startup_wait_seconds(con):
         log(
             f"last run was recent; waiting {wait / 60:.1f}m before the first scrape (SCRAPE_ON_STARTUP=1 skips)"
         )

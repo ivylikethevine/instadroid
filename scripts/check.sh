@@ -40,7 +40,9 @@ usage() {
   exit "${1:-0}"
 }
 
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+# Colour for a terminal; a check run in parallel writes to a file, and inherits the decision.
+if [ -n "${CHECK_COLOR:-}" ] || { [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; }; then
+  export CHECK_COLOR=1
   bold=$'\e[1m' red=$'\e[31m' green=$'\e[32m' yellow=$'\e[33m' reset=$'\e[0m'
 else
   bold="" red="" green="" yellow="" reset=""
@@ -51,9 +53,18 @@ fi
 install=""
 selected=()
 pytest_args=()
+one="" # --one <dir> <index> <check>: run one check for a parallel run (see the dispatch below)
 while [ $# -gt 0 ]; do
   case "$1" in
   -h | --help) usage ;;
+  --one)
+    one="$4"
+    exec >"$2/$3.out" 2>&1
+    export CHECK_RESULTS="$2/$3.results"
+    [ ! -s "$2/pytest-args" ] || mapfile -d '' pytest_args <"$2/pytest-args"
+    shift 4
+    break
+    ;;
   --install) install=1 ;;
   --all) selected+=("${all_groups[@]}") ;;
   --fast) selected+=(python test) ;;
@@ -101,7 +112,11 @@ export PATH
 results=()
 failed=0
 
-record() { # <status> <name> [detail]
+record() {                             # <status> <name> [detail]
+  if [ -n "${CHECK_RESULTS:-}" ]; then # a parallel run's check: its results go back through a file
+    printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >>"$CHECK_RESULTS"
+    return
+  fi
   local color="$green"
   case "$1" in
   FAIL) color="$red" failed=1 ;;
@@ -119,22 +134,27 @@ missing() {
   fi
 }
 
-# need <name> <tool>... - true when every tool is on PATH; otherwise `missing`
+# need <name> <tool>... - true when every tool is on PATH, each with a pin_note; otherwise `missing`
 need() {
   local name="$1" tool
   shift
   for tool in "$@"; do
-    command -v "$tool" >/dev/null 2>&1 && continue
+    if command -v "$tool" >/dev/null 2>&1; then
+      pin_note "$tool"
+      continue
+    fi
     missing "$name" "$tool not installed" "${install:-; CI tools: scripts/check.sh --install}"
     return 1
   done
 }
 
-# a CI tool on PATH that isn't the binary mise gives for the lock gets a note, not a failure
+# a CI tool on PATH that isn't the binary mise gives for the lock gets a note, not a failure; a tool mise
+# doesn't manage here, or one from the dev venv (its python, say), gets nothing
 pin_note() {
   local have want
   [ -n "$has_mise" ] || return 0
   have="$(command -v "$1")" || return 0
+  case "$have" in "$root/local/.venv/"* | "${VIRTUAL_ENV:-/nonexistent}/"*) return 0 ;; esac
   want="$(mise which "$1" 2>/dev/null)" || return 0
   [ "$have" = "$want" ] ||
     echo "${yellow}note:${reset} $have isn't the lock's $want; scripts/check.sh --install installs it"
@@ -201,13 +221,13 @@ check_ruff() {
   run "ruff format" ruff format --check .
 }
 
+# basedpyright leaves out everything under a dot-directory, named on the command line or not, so the Python
+# CI helpers are a project of their own: .github/scripts/pyrightconfig.json extends pyproject.toml's settings
+# from inside the folder.
 check_basedpyright() {
   need basedpyright basedpyright || return
   run basedpyright basedpyright
-  # basedpyright always skips dot-directories, so the Python CI helpers are named explicitly
-  local -a scripts
-  mapfile -d '' scripts < <(repo_files '.github/scripts/*.py')
-  [ "${#scripts[@]}" -eq 0 ] || run "basedpyright (.github/scripts)" basedpyright "${scripts[@]}"
+  run "basedpyright (.github/scripts)" basedpyright --project .github/scripts
 }
 
 check_lint_imports() {
@@ -246,7 +266,6 @@ check_osv() {
 
 check_shellcheck() {
   need shellcheck shellcheck || return
-  pin_note shellcheck
   local -a files
   mapfile -d '' files < <(repo_files '*.sh')
   run shellcheck shellcheck -S warning "${files[@]}"
@@ -254,8 +273,10 @@ check_shellcheck() {
 
 check_shfmt() {
   need shfmt shfmt || return
+  local -a files
+  mapfile -d '' files < <(repo_files '*.sh')
   # style from .editorconfig
-  run shfmt shfmt -d scripts/ app/entrypoint.sh .github/scripts/ .github/actions/
+  run shfmt shfmt -d "${files[@]}"
 }
 
 check_markdownlint() {
@@ -272,7 +293,6 @@ check_prettier() {
 
 check_lychee() {
   need lychee lychee || return
-  pin_note lychee
   md_files
   # relative links and #fragments only; link-check.yml checks external links after merge. Settings both
   # share (accepted codes, excluded paths, retries) are lychee.toml's.
@@ -295,7 +315,6 @@ check_docs_drift() {
 # file excuses it. With no gitleaks binary on PATH the scan leaves secrets to ci.yml's gitleaks step.
 check_plan_scan() {
   need plan-scan rg jq || return
-  pin_note rg
   local data
   if [ "${CI:-}" = true ]; then
     data="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/plan-scan"
@@ -309,7 +328,6 @@ check_plan_scan() {
 
 check_actionlint() {
   need actionlint actionlint shellcheck || return
-  pin_note actionlint
   run actionlint actionlint
 }
 
@@ -320,23 +338,16 @@ check_lint_workflows() {
 
 check_zizmor() {
   need zizmor zizmor || return
-  pin_note zizmor
   local -a offline=()
   # with no token zizmor can't reach the API for its online audits, so say so rather than half-try
   [ -n "${GH_TOKEN:-}" ] || offline=(--offline)
   # workflows, composite actions and dependabot.yml (which has audits of its own) by name, not all of
   # .github/: zizmor would also collect the workflows inside .github/node_modules
-  local -a inputs=()
-  local input
-  for input in .github/workflows .github/actions .github/dependabot.yml; do
-    [ -e "$input" ] && inputs+=("$input")
-  done
-  run zizmor zizmor --min-severity=medium "${offline[@]}" "${inputs[@]}"
+  run zizmor zizmor --min-severity=medium "${offline[@]}" .github/workflows .github/actions .github/dependabot.yml
 }
 
 check_hadolint() {
   need hadolint hadolint || return
-  pin_note hadolint
   advisory hadolint hadolint --failure-threshold warning app/Dockerfile
 }
 
@@ -371,43 +382,25 @@ check_compose() {
 
 # --- dispatch ------------------------------------------------------------------------------------
 
+if [ -n "$one" ]; then # a parallel run's check (below), in a process of its own
+  "check_$one"
+  exit 0
+fi
+
+# Each group's checks, by their check_<name> functions. Every check records its own result, so a group
+# runs all of its checks whatever the others did.
+checks=()
 for sub in "${selected[@]}"; do
   case "$sub" in
-  # every check records its own result, so a group runs all of its checks whatever the earlier ones did
-  python)
-    check_ruff
-    check_basedpyright
-    check_lint_imports
-    check_constricter
-    ;;
-  test) check_test ;;
-  audit) check_audit ;;
-  osv) check_osv ;;
-  shell)
-    check_shellcheck
-    check_shfmt
-    ;;
-  docs)
-    check_markdownlint
-    check_prettier
-    check_lychee
-    check_typos
-    check_docs_drift
-    check_plan_scan
-    ;;
-  workflows)
-    check_actionlint
-    check_lint_workflows
-    check_zizmor
-    ;;
-  docker)
-    check_hadolint
-    check_compose
-    ;;
-  # a single check by name: check_<name>, hyphens as underscores
+  python) checks+=(ruff basedpyright lint_imports constricter) ;;
+  shell) checks+=(shellcheck shfmt) ;;
+  docs) checks+=(markdownlint prettier lychee typos docs_drift plan_scan) ;;
+  workflows) checks+=(actionlint lint_workflows zizmor) ;;
+  docker) checks+=(hadolint compose) ;;
+  # test, audit, osv, or a single check by name, hyphens as underscores
   *)
     if declare -F "check_${sub//-/_}" >/dev/null; then
-      "check_${sub//-/_}"
+      checks+=("${sub//-/_}")
     else
       echo "check.sh: unknown subcommand $sub" >&2
       usage 2 >&2
@@ -415,6 +408,27 @@ for sub in "${selected[@]}"; do
     ;;
   esac
 done
+
+if [ "${#checks[@]}" -eq 1 ]; then
+  "check_${checks[0]}"
+else
+  # The checks run side by side, up to one a CPU, each as `check.sh --one` writing its output and results
+  # to files here, and each one's output is shown in turn once all are done. xargs, not background jobs:
+  # those ignore Ctrl-C in a script, and xargs's children don't, so an interrupted run leaves none behind.
+  case " ${checks[*]} " in *" markdownlint "* | *" prettier "*) node_tools ;; esac # npm ci once, before both
+  work="$(mktemp -d "${TMPDIR:-/tmp}/check.XXXXXX")"
+  # shellcheck disable=SC2064 # $work is fixed by now
+  trap "case '$work' in */check.??????) rm -r -- '$work' ;; esac" EXIT
+  [ "${#pytest_args[@]}" -eq 0 ] || printf '%s\0' "${pytest_args[@]}" >"$work/pytest-args"
+  for i in "${!checks[@]}"; do printf '%s %s\n' "$i" "${checks[$i]}"; done |
+    xargs -P "$(nproc 2>/dev/null || echo 4)" -n 2 bash "$0" --one "$work"
+  for i in "${!checks[@]}"; do
+    cat "$work/$i.out"
+    [ ! -f "$work/$i.results" ] || while IFS=$'\t' read -r status name detail; do
+      record "$status" "$name" "$detail"
+    done <"$work/$i.results"
+  done
+fi
 
 printf '\n%sSummary%s\n' "$bold" "$reset"
 printf '  %s\n' "${results[@]}"

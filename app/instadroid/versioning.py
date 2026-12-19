@@ -96,7 +96,7 @@ def versioned[**P, R](fn: Callable[P, R]) -> Versioned[P, R]:
     return Versioned(fn)
 
 
-def _unknown_hooks(profile: BaseProfile) -> list[str]:
+def unknown_hooks(profile: BaseProfile) -> list[str]:
     """Public methods a profile defines that don't match any @versioned function: almost certainly a
     typo, and otherwise silently never called."""
     base: set[str] = set(dir(BaseProfile))
@@ -133,7 +133,7 @@ def activate_profile(installed: str | None) -> None:
             f" (newest validated: {newest}; see docs/PROFILES.md)"
         )
     unknown: list[str]
-    if unknown := _unknown_hooks(profile):
+    if unknown := unknown_hooks(profile):
         warnings.append(
             f"profile {profile.name} defines {', '.join(unknown)}, which match no @versioned function"
         )

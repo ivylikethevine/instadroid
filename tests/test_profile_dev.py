@@ -1,15 +1,17 @@
 """Profile development: capture mode in the scraper, the screen/selector check (igprofiles.screens),
-and devtools/new_profile.py (scaffold, preflight, baseline commands, check, promote, validate).
-Nothing here runs docker or touches a device."""
+and devtools/new_profile.py (scaffold, preflight, baseline commands, check, promote, validate). docker and
+sudo are tests/dockerhost.py's stand-ins and new profiles land in a scratch directory: nothing here runs
+docker, touches a device or writes into app/igprofiles."""
 
+import io
 import json
 import re
+import shutil
 import sqlite3
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing
 from datetime import date
 from pathlib import Path
-from typing import NoReturn
 
 import igprofiles
 import pytest
@@ -18,15 +20,17 @@ from igprofiles import screens
 from igprofiles.base import Selectors
 from instadroid import config, db, diagnostics, scrape, versioning
 from lxml import etree
+from PIL import Image
 
 from tests.deviceflows import feed_device, following_list_screen, home_screen
+from tests.dockerhost import SUDO_DOCKER, DockerHost
 from tests.fakedevice import FakeDevice, hierarchy, node
-from tests.profilecli import HostChanges, decline, host_state
-from tests.support import FEED_445, V424
+from tests.profilecli import HostChanges, host_state
+from tests.support import FEED_445_XML, V424, dump_stems
 
 pytestmark: pytest.MarkDecorator = pytest.mark.usefixtures("fast_offline")
 
-FEED_XML: str = FEED_445.read_text()
+FEED_XML: str = FEED_445_XML
 
 
 # --- igprofiles.screens --------------------------------------------------------------------------
@@ -119,10 +123,6 @@ def capture_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return out
 
 
-def _captures(directory: Path) -> list[str]:
-    return sorted(p.name.removesuffix("_hierarchy.xml") for p in directory.glob("*_hierarchy.xml"))
-
-
 def test_capture_is_off_by_default(tmp_path: Path) -> None:
     diagnostics.capture_screen(FakeDevice({"a": FEED_XML}, "a"), "feed")
     assert not list(tmp_path.rglob("*_hierarchy.xml"))
@@ -133,11 +133,16 @@ def test_capture_numbers_screens_caps_each_and_always_keeps_failures(
 ) -> None:
     monkeypatch.setattr(config, "CAPTURE_PER_SCREEN", 2)
     d: FakeDevice = FakeDevice({"a": FEED_XML}, "a")
+
+    def screenshot() -> Image.Image:
+        return Image.new("RGB", (8, 8))  # the names are under test, not the pictures
+
+    d.screenshot = screenshot
     for _ in range(3):
         diagnostics.capture_screen(d, "feed")
     diagnostics.capture_screen(d, "share_sheet")
     diagnostics.dump_debug(d, "empty_feed0")  # a failure dump lands in the capture too, past the cap
-    assert _captures(capture_dir) == ["001-feed", "002-feed", "003-share_sheet", "004-feed-fail"]
+    assert dump_stems(capture_dir) == ["001-feed", "002-feed", "003-share_sheet", "004-feed-fail"]
     assert (capture_dir / "001-feed_screen.jpg").exists()
     assert (capture_dir / "001-feed_hierarchy.xml").read_text() == FEED_XML
 
@@ -148,16 +153,18 @@ def test_a_capture_failure_never_breaks_the_run(capture_dir: Path) -> None:
 
 
 def test_a_scrape_run_in_capture_mode_saves_every_screen_it_visits(
-    capture_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    con: sqlite3.Connection, schema_template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(config, "PROFILE_CAPTURE_DIR", "")
-    plain: scrape.RunStats = scrape.scrape_once(feed_device(), db.db_init())
+    plain: scrape.RunStats = scrape.scrape_once(feed_device(), con)
+    capture_dir: Path = tmp_path / "capture"
     monkeypatch.setattr(config, "PROFILE_CAPTURE_DIR", str(capture_dir))
+    monkeypatch.setattr(config, "CAPTURE_PER_SCREEN", 1)  # every screen once is all this needs
     monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "captured.sqlite"))
     monkeypatch.setattr(config, "MEDIA_DIR", tmp_path / "captured-media")
+    shutil.copyfile(schema_template, tmp_path / "captured.sqlite")
     stats: scrape.RunStats = scrape.scrape_once(feed_device(), db.db_init())
     assert stats == plain and stats["new"] == 3  # capturing doesn't change the run
-    captured: set[str] = {name.split("-")[1] for name in _captures(capture_dir)}
+    captured: set[str] = {name.split("-")[1] for name in dump_stems(capture_dir)}
     assert {
         "feed_switch_menu",
         "following_feed",
@@ -202,57 +209,38 @@ def test_a_build_no_profile_covers_is_refused(monkeypatch: pytest.MonkeyPatch) -
         new_profile.covering_profile("445.0.0.45.83")
 
 
-@pytest.fixture
-def scratch_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """A directory forked profiles land in, importable as igprofiles.vXYZ next to the real ones. Tests
-    fork a hypothetical v499, far above every validated build: no real profile covers it but the root, v424."""
-    root: Path = tmp_path / "igprofiles"
-    root.mkdir()
-    monkeypatch.setattr(igprofiles, "__path__", [str(root), *igprofiles.__path__])
-    real_available: Callable[[], list[str]] = igprofiles.available
-    monkeypatch.setattr(
-        igprofiles, "available", lambda: sorted({*real_available(), *(p.name for p in root.glob("v*"))})
-    )
-    monkeypatch.setattr(new_profile, "PROFILES_DIR", root)
-
-    def fixtures_dir(name: str) -> Path:
-        return root / name / "fixtures"
-
-    monkeypatch.setattr(igprofiles, "fixtures_dir", fixtures_dir)
-    yield root
-    mod: str
-    for mod in [m for m in sys.modules if m.startswith("igprofiles.v499")]:
-        del sys.modules[mod]
+# Tests fork a hypothetical v499 into conftest's scratch_profiles, far above every validated build: no real
+# profile covers it but the root, v424.
 
 
 def test_fork_creates_an_empty_profile_subclassing_the_covering_one(scratch_profiles: Path) -> None:
-    path: Path = new_profile.fork("499.0.0.34.72", root=scratch_profiles, today=date(2026, 9, 14))
+    path: Path = new_profile.fork("499.0.0.34.72", today=date(2026, 9, 14))
     assert path == scratch_profiles / "v499"
     profile: igprofiles.BaseProfile = igprofiles.load("v499")
-    assert (profile.major, profile.own_validated) == (499, ())
+    assert (profile.major, profile.validated) == (499, ())
     assert isinstance(profile, type(V424))
     assert profile.selectors == V424.selectors and profile.selectors is not V424.selectors
-    parent: igprofiles.BaseProfile | None = new_profile.parent_of(profile)
+    parent: igprofiles.BaseProfile | None = profile.parent
     assert parent is not None and parent.name == "v424"
     assert new_profile.covering_profile("499.0.0.34.72").name == "v499"  # it now covers 499
-    assert not versioning._unknown_hooks(profile)
+    assert not versioning.unknown_hooks(profile)
     assert "2026-09-14" in (path / "__init__.py").read_text()
     with pytest.raises(ValueError, match="already exists"):
-        new_profile.fork("499.0.0.34.72", root=scratch_profiles)
+        new_profile.fork("499.0.0.34.72")
 
 
-def test_fork_refuses_to_take_over_builds_validated_with_the_parent(scratch_profiles: Path) -> None:
+@pytest.mark.usefixtures("scratch_profiles")
+def test_fork_refuses_to_take_over_builds_validated_with_the_parent() -> None:
     newest: str = igprofiles.newest_build("v424") or ""
     with pytest.raises(ValueError, match=f"validated builds at or above {igprofiles.major_of(newest)}"):
-        new_profile.fork(newest, root=scratch_profiles)
+        new_profile.fork(newest)
     with pytest.raises(ValueError, match="v424 already exists"):
-        new_profile.fork("424.0.0.49.64", root=scratch_profiles)
+        new_profile.fork("424.0.0.49.64")
 
 
-def test_a_forked_profile_without_builds_runs_with_a_warning(
-    scratch_profiles: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    new_profile.fork("499.0.0.34.72", root=scratch_profiles)
+@pytest.mark.usefixtures("scratch_profiles")
+def test_a_forked_profile_without_builds_runs_with_a_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    new_profile.fork("499.0.0.34.72")
     monkeypatch.setattr(config, "IG_PROFILE", "")
     versioning.activate_profile("499.0.0.34.72")
     assert versioning.PROFILE.name == "v499"
@@ -277,12 +265,6 @@ def test_main_fork_reports_the_new_profile(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(new_profile, "ROOT", tmp_path)
-    real_fork: Callable[[str, Path], Path] = new_profile.fork
-
-    def fork_into_scratch(build: str) -> Path:  # fork()'s default root is bound to the real app/igprofiles/
-        return real_fork(build, scratch_profiles)
-
-    monkeypatch.setattr(new_profile, "fork", fork_into_scratch)
     assert new_profile.main(["fork", "499.0.0.34.72"]) == 0
     assert capsys.readouterr().out == (
         "created igprofiles/v499; override what drifted, then `check 499.0.0.34.72` again\n"
@@ -307,7 +289,7 @@ def test_add_validated_keeps_one_sorted_tuple(tmp_path: Path) -> None:
 
 def test_add_validated_extends_the_root_profile(tmp_path: Path) -> None:
     init: Path = tmp_path / "__init__.py"
-    init.write_text(Path(igprofiles.__file__).with_name("v424").joinpath("__init__.py").read_text())
+    init.write_text((igprofiles.profile_dir("v424") / "__init__.py").read_text())
     new_profile.add_validated(init, "499.0.0.50.1")
     assert '",\n        "499.0.0.50.1",\n    )\n' in init.read_text()
 
@@ -335,10 +317,8 @@ def test_baseline_runs_the_working_tree_against_a_scratch_database() -> None:
     assert cmd[:7] == ["docker", "compose", "--project-directory", "/repo", "run", "--rm", "--no-deps"]
     assert cmd[cmd.index("-v") + 1] == "/repo/app:/app:ro"
     assert "IG_PROFILE=" in cmd and cmd[-4:] == ["app", "python", "scraper.py", "once"]
-    through_sudo: list[str] = new_profile.compose_run(
-        ["once"], env, root=Path("/repo"), docker=new_profile.SUDO_DOCKER
-    )
-    assert through_sudo == [*new_profile.SUDO_DOCKER, *cmd[1:]]
+    through_sudo: list[str] = new_profile.compose_run(["once"], env, root=Path("/repo"), docker=SUDO_DOCKER)
+    assert through_sudo == [*SUDO_DOCKER, *cmd[1:]]
 
 
 @pytest.mark.parametrize(
@@ -361,20 +341,15 @@ def test_host_available_mib() -> None:
     assert new_profile.host_available_mib("MemTotal: 64000000 kB\nMemAvailable:   4194304 kB\n") == 4096
 
 
-def test_read_host_state_without_docker_or_meminfo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def nothing(cmd: Sequence[str]) -> str:
-        return ""
-
-    monkeypatch.setattr(new_profile, "_output", nothing)
+def test_read_host_state_without_a_daemon_or_meminfo(
+    docker_host: DockerHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker_host.stage(security=None, redroid_running=False)
     monkeypatch.setattr(new_profile, "MEMINFO", tmp_path / "missing")  # no /proc/meminfo outside Linux
     state: new_profile.HostState = new_profile.read_host_state()
     assert state == new_profile.HostState(
         redroid_running=False, app_running=False, redroid_mem="", host_available_mib=0
     )
-
-
-def _no_commands(cmd: Sequence[str], log_path: Path) -> NoReturn:
-    pytest.fail("ran a command")
 
 
 def test_preflight_passes_with_headroom_and_the_scraper_stopped() -> None:
@@ -401,19 +376,18 @@ def test_an_install_alone_skips_the_memory_checks() -> None:
 
 
 def test_baseline_stops_before_touching_the_device_when_preflight_fails(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ready_baseline: DockerHost, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(new_profile, "read_host_state", lambda: host_state(app_running=True))
-    monkeypatch.setattr(new_profile, "_run_logged", _no_commands)
+    ready_baseline.stage(app_running=True)
     assert new_profile.baseline("445.0.0.45.83", yes=True) == 1
     assert "docker compose stop app" in capsys.readouterr().out
+    assert ready_baseline.compose_calls() == []
 
 
-def test_baseline_asks_first(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(new_profile, "read_host_state", host_state)
-    monkeypatch.setattr(new_profile, "_confirm", decline)
-    monkeypatch.setattr(new_profile, "_run_logged", _no_commands)
+def test_baseline_asks_first(ready_baseline: DockerHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\n"))
     assert new_profile.baseline("445.0.0.45.83") == 1
+    assert ready_baseline.compose_calls() == []
 
 
 @pytest.mark.parametrize(("answer", "confirmed"), [("y", True), (" Yes ", True), ("", False), ("no", False)])
@@ -429,50 +403,38 @@ def test_confirm_reads_a_yes(monkeypatch: pytest.MonkeyPatch, answer: str, confi
     assert prompts == ["Drive the device now? [y/N] "]
 
 
-@pytest.mark.usefixtures("ready_baseline")
 def test_baseline_installs_runs_and_checks(
-    dev_dirs: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ready_baseline: DockerHost, dev_dirs: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    commands: list[list[str]] = []
-
-    def run_logged(cmd: Sequence[str], log_path: Path) -> int:
-        commands.append(list(cmd))
-        return 0
-
-    monkeypatch.setattr(new_profile, "_run_logged", run_logged)
     assert new_profile.baseline("445.0.0.45.83", yes=True) == 0
+    commands: list[list[str]] = ready_baseline.compose_calls()
     assert [c[c.index("scraper.py") + 1 :] for c in commands] == [["install", "445.0.0.45.83"], ["once"]]
     assert (dev_dirs / "445" / "dumps").is_dir()
+    assert "scraper.py install 445.0.0.45.83" in (dev_dirs / "445" / "baseline.log").read_text()
     out: str = capsys.readouterr().out
     assert "No captured screens" in out and "new-profile restore" in out
 
 
-@pytest.mark.usefixtures("ready_baseline")
 def test_baseline_stops_when_the_install_fails(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ready_baseline: DockerHost, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    commands: list[list[str]] = []
-
-    def failing_install(cmd: Sequence[str], log_path: Path) -> int:
-        commands.append(list(cmd))
-        return 1
-
-    monkeypatch.setattr(new_profile, "_run_logged", failing_install)
+    ready_baseline.stage(compose_exit=1)
     assert new_profile.baseline("445.0.0.45.83", yes=True) == 1
+    commands: list[list[str]] = ready_baseline.compose_calls()
     assert [c[-2:] for c in commands] == [["install", "445.0.0.45.83"]]  # no run after a failed install
-    assert "install failed; see dev/445/baseline.log" in capsys.readouterr().out
+    assert f"install failed; see {new_profile.DEV_SUBDIR}/445/baseline.log" in capsys.readouterr().out
 
 
 def test_restore_needs_a_default_build(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    docker_host: DockerHost, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def no_build(profile: str | None = None) -> str | None:
         return None
 
     monkeypatch.setattr(igprofiles, "default_build", no_build)
-    monkeypatch.setattr(new_profile, "_run_logged", _no_commands)
     assert new_profile.restore(yes=True) == 1
     assert "no default build" in capsys.readouterr().out
+    assert docker_host.compose_calls() == []
 
 
 # --- check, promote, validate --------------------------------------------------------------------
@@ -511,10 +473,9 @@ def test_check_report_flags_drift_popups_and_uncaptured_screens(tmp_path: Path) 
     assert "- **story_viewer**: not captured" in text
 
 
-def test_check_compares_parsing_with_the_parent_when_it_differs(
-    scratch_profiles: Path, tmp_path: Path
-) -> None:
-    path: Path = new_profile.fork("499.0.0.34.72", root=scratch_profiles)
+@pytest.mark.usefixtures("scratch_profiles")
+def test_check_compares_parsing_with_the_parent_when_it_differs(tmp_path: Path) -> None:
+    path: Path = new_profile.fork("499.0.0.34.72")
     (path / "selectors.py").write_text(
         (path / "selectors.py").read_text() + 'SELECTORS["share_id"] = "row_feed_share_button"\n'
     )
@@ -526,43 +487,42 @@ def test_check_compares_parsing_with_the_parent_when_it_differs(
     assert report.parsed_parent and report.parsed != report.parsed_parent
 
 
-def _record_run(db_path: Path, **values: str | int | None) -> None:
-    con: sqlite3.Connection = sqlite3.connect(db_path)
-    con.execute(
-        "CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, started_at TEXT, finished_at TEXT, new_posts INTEGER,"
-        " error TEXT, warning TEXT, ig_version TEXT, new_stories INTEGER, mem_peak_mb INTEGER,"
-        " redroid_image TEXT, android_release TEXT)"
-    )
-    row: dict[str, str | int | None] = {
-        "ig_version": "499.0.0.34.72",
-        "error": None,
-        "new_posts": 3,
-        "new_stories": 1,
-    }
-    row |= values
-    con.execute(
-        f"INSERT INTO runs ({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values())
-    )
-    con.commit()
-    con.close()
+def _record_run(
+    db_path: Path,
+    template: Path,
+    ig_version: str = "499.0.0.34.72",
+    error: str | None = None,
+    new_posts: int = 3,
+    warning: str | None = None,
+    mem_peak_mb: int | None = None,
+) -> None:
+    """A run recorded in a baseline's database at `db_path`, the scraper's own schema (copied from
+    conftest's `schema_template` the first time), with one new story."""
+    if not db_path.exists():
+        shutil.copyfile(template, db_path)
+    con: sqlite3.Connection
+    at: str = "2026-09-14T12:00:00+00:00"
+    with closing(sqlite3.connect(db_path)) as con:
+        db.record_run(
+            con, at, at, new_posts, error, {"ig_version": ig_version},
+            new_stories=1, warning=warning, mem_peak_mb=mem_peak_mb,
+        )  # fmt: skip
 
 
-def test_run_summary_is_none_without_a_recorded_run(tmp_path: Path) -> None:
+def test_run_summary_is_none_without_a_recorded_run(tmp_path: Path, schema_template: Path) -> None:
     db_path: Path = tmp_path / "posts.sqlite"
     assert new_profile.run_summary(db_path) is None  # no database at all
     db_path.touch()
     assert new_profile.run_summary(db_path) is None  # an empty database: no runs table
-    con: sqlite3.Connection = sqlite3.connect(db_path)
-    con.execute("CREATE TABLE runs (id INTEGER PRIMARY KEY, ig_version TEXT)")
-    con.commit()
-    con.close()
+    shutil.copyfile(schema_template, db_path)
     assert new_profile.run_summary(db_path) is None  # a runs table with no rows
 
 
-def test_check_report_describes_the_latest_baseline_run(tmp_path: Path) -> None:
+def test_check_report_describes_the_latest_baseline_run(tmp_path: Path, schema_template: Path) -> None:
     db_path: Path = tmp_path / "posts.sqlite"
     _record_run(
         db_path,
+        schema_template,
         ig_version="445.0.0.45.83",
         error="DeviceNotReady('could not bring com.instagram.android to the foreground')",
         warning="memory guard stopped the run at 90%",
@@ -576,15 +536,15 @@ def test_check_report_describes_the_latest_baseline_run(tmp_path: Path) -> None:
     assert "Run warning: memory guard stopped the run at 90%" in text
     assert "**The run scraped Instagram 445.0.0.45.83, not 499.0.0.34.72.**" in text
     assert text.endswith("No captured screens. Run `new-profile baseline` first.\n")
-    _record_run(db_path)  # a clean run of the right build
+    _record_run(db_path, schema_template)  # a clean run of the right build
     text = new_profile.render_report("499.0.0.34.72", V424, [], new_profile.run_summary(db_path))
     assert "no error" in text and "Run warning" not in text and "not 499.0.0.34.72" not in text
 
 
 def test_validating_a_build_records_it_and_its_fixtures_with_the_covering_profile(
-    scratch_profiles: Path, dev_dirs: Path
+    scratch_profiles: Path, dev_dirs: Path, schema_template: Path
 ) -> None:
-    new_profile.fork("499.0.0.34.72", root=scratch_profiles)
+    new_profile.fork("499.0.0.34.72")
     profile: igprofiles.BaseProfile = igprofiles.load("v499")
     build: str = "499.0.0.34.72"
     problems: list[str] = new_profile.validation_problems(profile, build, None)
@@ -599,12 +559,12 @@ def test_validating_a_build_records_it_and_its_fixtures_with_the_covering_profil
     assert (fixtures / "feed_499.xml").exists() and (fixtures / "feed_499.expected.json").exists()
 
     db_path: Path = dev / "posts.sqlite"
-    _record_run(db_path, ig_version="499.0.0.1.1", new_posts=0, error="DeviceNotReady('x')")
+    _record_run(db_path, schema_template, ig_version="499.0.0.1.1", new_posts=0, error="DeviceNotReady('x')")
     problems = new_profile.validation_problems(profile, build, new_profile.run_summary(db_path))
     assert any("scraped Instagram 499.0.0.1.1, not 499.0.0.34.72" in p for p in problems)
     assert any("failed" in p for p in problems) and any("no posts" in p for p in problems)
 
-    _record_run(db_path)
+    _record_run(db_path, schema_template)
     assert new_profile.validation_problems(profile, build, new_profile.run_summary(db_path)) == []
     assert new_profile.validate(build) == 0
     assert (
@@ -617,7 +577,7 @@ def test_validating_a_build_records_it_and_its_fixtures_with_the_covering_profil
 def test_validate_lists_what_is_still_missing(
     scratch_profiles: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    new_profile.fork("499.0.0.34.72", root=scratch_profiles)
+    new_profile.fork("499.0.0.34.72")
     assert new_profile.validate("499.0.0.34.72") == 1
     out: str = capsys.readouterr().out
     assert "can't be marked validated with v499 yet:" in out
@@ -711,26 +671,31 @@ def test_pseudonymize_covers_the_story_tray_and_the_following_list() -> None:
     assert "user1" in rows and "user2" in rows
 
 
+def test_pseudonymize_leaves_a_screen_with_no_names_as_it_is() -> None:
+    assert 'text="Home"' in promote_dump.pseudonymize(hierarchy(node(text="Home")))
+
+
 def test_promote_writes_nothing_when_scrubbing_changes_the_parse(
     scratch_profiles: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def scrub_everything(xml: str) -> str:
-        return hierarchy()
+    def scrub_everything(root: etree._Element, names: dict[str, str]) -> None:
+        child: etree._Element
+        for child in list(root):
+            root.remove(child)
 
-    monkeypatch.setattr(promote_dump, "pseudonymize", scrub_everything)
+    monkeypatch.setattr(promote_dump, "_scrub", scrub_everything)
+    new_profile.fork("499.0.0.34.72")
     dump: Path = tmp_path / "001-feed_hierarchy.xml"
     dump.write_text(FEED_XML)
     with pytest.raises(ValueError, match="changed what the parsers find; not writing a fixture"):
-        promote_dump.promote(dump, "v424", "feed_445")
-    assert not (scratch_profiles / "v424").exists()
+        promote_dump.promote(dump, "v499", "feed_499")
+    assert not (scratch_profiles / "v499" / "fixtures").exists()
 
 
 def test_rerecord_rewrites_every_fixture_expectation(scratch_profiles: Path) -> None:
-    fixtures: Path = scratch_profiles / "v424" / "fixtures"
+    new_profile.fork("499.0.0.34.72")  # parses as v424 does: nothing changed yet
+    fixtures: Path = scratch_profiles / "v499" / "fixtures"
     stale: Path = _write_fixture(fixtures, "feed_445", FEED_XML, "{}")
     _write_fixture(fixtures, "feed_444", FEED_XML, "{}")
-    assert promote_dump.rerecord("v424") == [fixtures / "feed_444.expected.json", stale]
-    real: str = (
-        Path(igprofiles.__file__).parent / "v424" / "fixtures" / "feed_445.expected.json"
-    ).read_text()
-    assert stale.read_text() == real
+    assert promote_dump.rerecord("v499") == [fixtures / "feed_444.expected.json", stale]
+    assert stale.read_text() == (igprofiles.fixtures_dir("v424") / "feed_445.expected.json").read_text()

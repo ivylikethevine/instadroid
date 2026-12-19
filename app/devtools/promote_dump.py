@@ -18,7 +18,7 @@ import argparse
 import json
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -87,11 +87,40 @@ def fixture_problems(profile: BaseProfile, recorded: Path) -> list[str]:
     return problems
 
 
+# What identifiers() reads names out of, compiled once: it runs on every attribute of every node.
+_BY_DISPLAY: re.Pattern[str] = re.compile(r"\bby ([^,]+),")
+_MENTION: re.Pattern[str] = re.compile(r"(?:\b(?:Liked by|by|of)\s|@)([\w.]{3,30})\b")
+_LEADING_HANDLE: re.Pattern[str] = re.compile(r"^([\w.]{3,30})(?: and \d+ others?$|'s story\b)")
+_NOTE: re.Pattern[str] = re.compile(r"^([\w.]{3,30}) shared a note: (.*)$", re.S)
+_COLLAB: re.Pattern[str] = re.compile(r"^([\w.]{3,30}) and ([\w.]{3,30})$")
+_AUDIO: re.Pattern[str] = re.compile(r"^\s*(.+?) · (.+?)\s*$")
+_MEDIA_BY: re.Pattern[str] = re.compile(r"^(?:Photo|Video|Reel|Carousel)(?: \d+ of \d+)? by ([^,]+),")
+_FOLLOW: re.Pattern[str] = re.compile(r"^Follow (.+)$")
+_MESSAGE: re.Pattern[str] = re.compile(r"^Message (.+)$", re.S)
+_COUNT: re.Pattern[str] = re.compile(r"^[\d,.]+[KM]? (followers?|following|subscriptions?)$", re.I)
+_OWN_HANDLE: re.Pattern[str] = re.compile(r"[a-z0-9_.]{3,30}")
+
+
+def word_pattern(values: Iterable[str], folded: frozenset[str] = frozenset()) -> re.Pattern[str] | None:
+    """One regex finding any of `values` as a whole word, so "ab" isn't found inside "ab_c" or "ab.c",
+    longest first; a value in `folded` matches ignoring case. None for no values. pseudonymize() replaces
+    what this finds, and leak-scan searches with it, so the two find the same things."""
+    ordered: list[str] = sorted(values, key=len, reverse=True)  # "ab_c" before "ab"
+    if not ordered:
+        return None
+    alternatives: str = "|".join(rf"(?i:{re.escape(v)})" if v in folded else re.escape(v) for v in ordered)
+    return re.compile(rf"(?<![\w.])(?:{alternatives})(?!\w)")
+
+
 def identifiers(xml: str) -> dict[str, str]:
     """{value: placeholder} for every account, display name, place, caption and other personal text the
     parsers find in a dump, or that sits where one would (the active profile's selectors). leak-scan
     reads real dumps through this too, to know what to search the repository for."""
-    found: parsing.ScreenParse = parsing.parse_screen(xml)
+    return _identifiers(etree.fromstring(xml.encode()), parsing.parse_screen(xml))
+
+
+def _identifiers(root: etree._Element, found: parsing.ScreenParse) -> dict[str, str]:
+    """identifiers() of the dump `root` is, which the parsers found `found` in."""
     names: dict[str, str] = {}
 
     def alias(value: str, kind: str) -> None:
@@ -103,7 +132,7 @@ def identifiers(xml: str) -> dict[str, str]:
     for p in found["posts"]:
         alias(p["username"], "user")
         alias(p["place"], "Place ")
-        if m := re.search(r"\bby ([^,]+),", p["alt"]):
+        if m := _BY_DISPLAY.search(p["alt"]):
             alias(m.group(1), "Display ")
         alias(p["caption"].rstrip("…").strip(), "Caption ")
     item: parsing.StoryItem
@@ -112,7 +141,6 @@ def identifiers(xml: str) -> dict[str, str]:
     username: str
     for username in found["following_list"]:
         alias(username, "user")
-    root: etree._Element = etree.fromstring(xml.encode())
     selectors: Selectors = versioning.PROFILE.selectors
     value: str | None
     n: etree._Element
@@ -130,41 +158,37 @@ def identifiers(xml: str) -> dict[str, str]:
                 alias(m["user"], "user")
             # "Liked by <someone>", "by <someone>", an @mention, "<someone> and 3 others",
             # "Profile picture of <someone>", "<someone>'s story", "<someone> shared a note: <text>".
-            handles: list[str] = [
-                h[1] for h in re.finditer(r"(?:\b(?:Liked by|by|of)\s|@)([\w.]{3,30})\b", value)
-            ]
-            handles += [h[1] for h in re.finditer(r"^([\w.]{3,30})(?: and \d+ others?$|'s story\b)", value)]
-            if m := re.match(r"^([\w.]{3,30}) shared a note: (.*)$", value, re.S):
+            handles: list[str] = [h[1] for h in _MENTION.finditer(value)]
+            handles += [h[1] for h in _LEADING_HANDLE.finditer(value)]
+            if m := _NOTE.match(value):
                 handles.append(m.group(1))
                 alias(m.group(2).strip(), "Note ")
             # A collab post's two authors; both lowercase-initial, so "Search and explore" stays.
-            if (m := re.match(r"^([\w.]{3,30}) and ([\w.]{3,30})$", value)) and not (
-                m.group(1)[0].isupper() or m.group(2)[0].isupper()
-            ):
+            if (m := _COLLAB.match(value)) and not (m.group(1)[0].isupper() or m.group(2)[0].isupper()):
                 handles += [m.group(1), m.group(2)]
             for handle in handles:
                 if handle not in ("others", "you") and not handle[0].isupper():
                     alias(handle, "user")
             # A Reel's audio credit, "<artist> · <track>" (or "<account> · Original audio").
-            if m := re.match(r"^\s*(.+?) · (.+?)\s*$", value):
+            if m := _AUDIO.match(value):
                 alias(m.group(1), "Artist ")
                 if m.group(2) != "Original audio":
                     alias(m.group(2), "Track ")
             # A media description on a card no parser returned: "Reel by <display name>, 82 likes, ...".
-            if m := re.match(r"^(?:Photo|Video|Reel|Carousel)(?: \d+ of \d+)? by ([^,]+),", value):
+            if m := _MEDIA_BY.match(value):
                 alias(m.group(1), "Display ")
             # "Follow <display name>" on a suggested account.
-            if (m := re.match(r"^Follow (.+)$", value)) and m.group(1) not in ("back", "Back"):
+            if (m := _FOLLOW.match(value)) and m.group(1) not in ("back", "Back"):
                 alias(m.group(1), "Display ")
             # A Following-list row's "Message <display name>" button; its subtitle repeats the name.
-            if m := re.match(r"^Message (.+)$", value, re.S):
+            if m := _MESSAGE.match(value):
                 alias(m.group(1), "Display ")
             # The account's own counts on its profile and Following list.
-            if m := re.match(r"^[\d,.]+[KM]? (followers?|following|subscriptions?)$", value, re.I):
+            if m := _COUNT.match(value):
                 names.setdefault(value, f"0 {m.group(1)}")
         # The logged-in account's username, as the title of its own Following list.
-        if id_matches(n.get("resource-id") or "", "action_bar_title") and re.fullmatch(
-            r"[a-z0-9_.]{3,30}", n.get("text") or ""
+        if id_matches(n.get("resource-id") or "", "action_bar_title") and _OWN_HANDLE.fullmatch(
+            n.get("text") or ""
         ):
             alias(n.get("text") or "", "user")
     return names
@@ -172,26 +196,39 @@ def identifiers(xml: str) -> dict[str, str]:
 
 def pseudonymize(xml: str) -> str:
     """Replace every account, display name, place and caption the parsers find with a placeholder."""
-    names: dict[str, str] = identifiers(xml)
     root: etree._Element = etree.fromstring(xml.encode())
-    ordered: list[str] = sorted(names, key=len, reverse=True)  # "ab_c" before "ab"
-    pattern: re.Pattern[str] | None = (
-        re.compile("|".join(rf"(?<![\w.]){re.escape(v)}(?![\w])" for v in ordered)) if ordered else None
-    )
+    _scrub(root, _identifiers(root, parsing.parse_screen(xml)))
+    return etree.tostring(root, encoding="unicode", xml_declaration=False)
+
+
+def _scrub(root: etree._Element, names: dict[str, str]) -> None:
+    """Replace each of `names` in the dump `root` is with its placeholder, in place."""
+    pattern: re.Pattern[str] | None = word_pattern(names)
+    if pattern is None:
+        return
     n: etree._Element
     attr: str
     value: str | None
     for n in root.iter("node"):
         for attr in ("text", "content-desc", "hint"):
-            if pattern and (value := n.get(attr)):
+            if value := n.get(attr):
                 n.set(attr, pattern.sub(lambda m: names[m.group(0)], value))
-    return etree.tostring(root, encoding="unicode", xml_declaration=False)
 
 
-def leftover_text(xml: str) -> list[str]:
-    root: etree._Element = etree.fromstring(xml.encode())
+def leftover_text(root: etree._Element) -> list[str]:
+    """Every text value left in a dump, less the UI chrome that is the same for everyone."""
     values: set[str] = {n.get(a) or "" for n in root.iter("node") for a in ("text", "content-desc", "hint")}
     return sorted(v for v in values if v and not _CHROME.match(v))
+
+
+def summary(found: parsing.ScreenParse) -> str:
+    """What the parsers found in a screen, in a line."""
+    posts: list[parsing.ParsedPost] = found["posts"]
+    return (
+        f"{len(posts)} post(s) ({sum(bool(p['caption']) for p in posts)} captioned,"
+        f" {sum(bool(p['complete']) for p in posts)} complete), {len(found['story_tray'])} story tray item(s),"
+        f" {len(found['following_list'])} following row(s)"
+    )
 
 
 type Shape = tuple[list[tuple[str, bool, bool, bool, bool]], list[bool], int]
@@ -220,10 +257,13 @@ def promote(dump: Path, profile_name: str, name: str) -> Promoted:
     """Scrub `dump` into igprofiles/<profile>/fixtures/<name>.xml and record what the parsers find in
     it under that profile. Raises ValueError, writing nothing, if scrubbing changed what parses."""
     raw: str = dump.read_text()
+    root: etree._Element = etree.fromstring(raw.encode())  # scrubbed in place: the fixture's tree
     with versioning.using(igprofiles.load(profile_name)):
-        clean: str = pseudonymize(raw)
+        before: parsing.ScreenParse = parsing.parse_screen(raw)
+        _scrub(root, _identifiers(root, before))
+        clean: str = etree.tostring(root, encoding="unicode", xml_declaration=False)
         result: parsing.ScreenParse = parsing.parse_screen(clean)
-        if shape(result) != shape(parsing.parse_screen(raw)):
+        if shape(result) != shape(before):
             raise ValueError(
                 f"pseudonymizing {dump.name} changed what the parsers find; not writing a fixture"
             )
@@ -231,7 +271,7 @@ def promote(dump: Path, profile_name: str, name: str) -> Promoted:
     xml_path.parent.mkdir(exist_ok=True)
     xml_path.write_text("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n" + clean + "\n")
     write_expected(xml_path, result)
-    return Promoted(xml_path, result, leftover_text(clean))
+    return Promoted(xml_path, result, leftover_text(root))
 
 
 def rerecord(profile_name: str) -> list[Path]:
@@ -244,12 +284,8 @@ def rerecord(profile_name: str) -> list[Path]:
 
 
 def print_promoted(promoted: Promoted) -> None:
-    result: parsing.ScreenParse = promoted.result
     print(f"wrote {promoted.xml_path.relative_to(ROOT)} (+ .expected.json):")
-    print(
-        f"  {len(result['posts'])} post(s), {sum(bool(p['caption']) for p in result['posts'])} with captions;"
-        f" {len(result['story_tray'])} story tray item(s); {len(result['following_list'])} following row(s)"
-    )
+    print(f"  {summary(promoted.result)}")
     print("\nReview before committing — text still in the fixture:")
     value: str
     for value in promoted.leftovers:

@@ -15,15 +15,15 @@ from collections.abc import Callable, Iterator
 from html import escape
 from itertools import batched
 from pathlib import Path
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 from urllib.parse import quote, unquote
 
 from shared import jsonvalues, sqlrows
 from shared.captions import caption_html, profile_url
-from shared.pagestyle import PAGE_STYLE
+from shared.pagestyle import PAGE_STYLE, page, table
 
-from . import config, db
-from .common import log
+from . import config, db, retention
+from .common import log, write_then_rename
 
 BATCH_POSTS: int = 200
 PAGE_POSTS: int = 100
@@ -71,9 +71,10 @@ def safe_name(name: str) -> str:
 
 
 def _inside(root: Path, relative: str | Path) -> Path | None:
-    """root/relative, unless it resolves (symlinks followed) somewhere outside root."""
+    """root/relative, unless it resolves (symlinks followed) somewhere outside root, which is resolved
+    already."""
     path: Path = root / relative
-    return path if path.resolve().is_relative_to(root.resolve()) else None
+    return path if path.resolve().is_relative_to(root) else None
 
 
 def _target(root: Path, relative: str | Path) -> Path:
@@ -88,21 +89,27 @@ def _write_whole(root: Path, relative: str, fill: Callable[[Path], object]) -> N
     """Have `fill` write root/relative through a temporary file beside it, so an interrupted export
     never leaves half of one."""
     path: Path = _target(root, relative)
-    tmp: Path = _target(root, relative + ".tmp")
-    tmp.parent.mkdir(parents=True, exist_ok=True)
-    fill(tmp)
-    tmp.replace(path)
+    _ = _target(root, relative + ".part")  # where write_then_rename() writes first
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_then_rename(path, fill)
 
 
 def _write(root: Path, relative: Path, content: str) -> None:
     _write_whole(root, str(relative), lambda tmp: tmp.write_text(content, encoding="utf-8"))
 
 
-def _copy_media(root: Path, file: str) -> bool:
+class _MediaRoots(NamedTuple):
+    """The two folders a media file is copied between, resolved once for the whole export."""
+
+    source: Path  # MEDIA_DIR
+    archive: Path  # the archive's media/
+
+
+def _copy_media(roots: _MediaRoots, file: str) -> bool:
     """Copy one media file into the archive unless it's there already. False when it can't be had: its
     source is gone, or its stored name points outside MEDIA_DIR or the archive's media/."""
-    media: Path = _target(root, "media")
-    source: Path | None = _inside(config.MEDIA_DIR, file)
+    media: Path = roots.archive
+    source: Path | None = _inside(roots.source, file)
     dest: Path | None = _inside(media, file)
     if source is None or dest is None:
         log(f"WARN: export skipped media file with an unsafe name: {file!r}")
@@ -115,8 +122,8 @@ def _copy_media(root: Path, file: str) -> bool:
     return True
 
 
-def _posts_of(con: sqlite3.Connection, username: str) -> Iterator[sqlite3.Row]:
-    """One account's posts, read a batch at a time; no read stays open between batches, so a running
+def _batches_of(con: sqlite3.Connection, username: str) -> Iterator[list[sqlite3.Row]]:
+    """One account's posts, a batch at a time; no read stays open between batches, so a running
     scrape can still write."""
     after: str = ""
     rows: list[sqlite3.Row]
@@ -126,18 +133,13 @@ def _posts_of(con: sqlite3.Connection, username: str) -> Iterator[sqlite3.Row]:
             (username, after, BATCH_POSTS),
         )
     ):
-        yield from rows
+        yield rows
         after = sqlrows.must_str(rows[-1], "id")
 
 
-def _exported(con: sqlite3.Connection, root: Path, row: sqlite3.Row) -> ExportedPost:
-    """A posts row as its JSON form, with its media copied into the archive."""
+def _exported(roots: _MediaRoots, row: sqlite3.Row, files: list[str]) -> ExportedPost:
+    """A posts row as its JSON form, with its media `files` copied into the archive."""
     post: db.StoredPost = db.stored_post(row)
-    slides: list[sqlite3.Row] = sqlrows.fetch_all(
-        con.execute("SELECT file FROM media WHERE post_id = ? ORDER BY idx", (post["id"],))
-    )
-    files: list[str] = [post["media_file"]] if post["media_file"] else []
-    files += [sqlrows.must_str(s, 0) for s in slides]
     return {
         "id": post["id"],
         "username": post["username"],
@@ -148,7 +150,7 @@ def _exported(con: sqlite3.Connection, root: Path, row: sqlite3.Row) -> Exported
         "caption": post["caption"],
         "place": post["place"],
         "url": post["url"],
-        "media": [f for f in files if _copy_media(root, f)],
+        "media": [f for f in files if _copy_media(roots, f)],
     }
 
 
@@ -211,15 +213,6 @@ def _post_html(post: ExportedPost) -> str:
     )
 
 
-def _html(title: str, body: str) -> str:
-    return (
-        '<!doctype html>\n<html><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width">'
-        f"<title>{escape(title)}</title><style>{_STYLE}</style></head>\n"
-        f"<body><h1>{escape(title)}</h1>\n{body}\n</body></html>\n"
-    )
-
-
 def _page_name(number: int) -> str:
     return "index.html" if number == 1 else f"page-{number}.html"
 
@@ -249,12 +242,12 @@ def _account_pages(root: Path, account_dir: Path) -> _Account | None:
             links.append(f'<a href="{_page_name(number - 1)}">Newer</a>')
         if number < len(pages):
             links.append(f'<a href="{_page_name(number + 1)}">Older</a>')
-        nav: str = f"<p>{' · '.join(links)}</p>"
+        nav: str = " · ".join(links)
         articles: str = "".join(_post_html(shown) for key in chunk if (shown := _read_post(key[2])))
         _write(
             root,
             Path("accounts", account_dir.name, _page_name(number)),
-            _html(username, nav + articles + nav),
+            page(username, _STYLE, f"{articles}<p>{nav}</p>", nav=nav) + "\n",
         )
     return {
         "username": username,
@@ -276,8 +269,8 @@ def _write_site(root: Path) -> None:
         f"<td>{a['posts']}</td><td>{escape(a['latest'][:10])}</td></tr>"
         for a in accounts
     )
-    table: str = f"<table><tr><th>Account</th><th>Posts</th><th>Latest</th></tr>{rows}</table>"
-    _write(root, Path("index.html"), _html("Instagram archive", table))
+    index: str = page("Instagram archive", _STYLE, table(["Account", "Posts", "Latest"], rows))
+    _write(root, Path("index.html"), index + "\n")
 
 
 def export_posts(con: sqlite3.Connection, directory: str, html: bool = True) -> Summary:
@@ -291,15 +284,21 @@ def export_posts(con: sqlite3.Connection, directory: str, html: bool = True) -> 
             con.execute("SELECT DISTINCT username FROM posts WHERE username IS NOT NULL ORDER BY username")
         )
     ]
+    roots: _MediaRoots = _MediaRoots(config.MEDIA_DIR.resolve(), _target(root, "media").resolve())
     posts: int = 0
     username: str
+    batch: list[sqlite3.Row]
     row: sqlite3.Row
     for username in usernames:
-        for row in _posts_of(con, username):
-            post: ExportedPost = _exported(con, root, row)
-            relative: Path = Path("data", safe_name(username), safe_name(post["id"]) + ".json")
-            _write(root, relative, json.dumps(post, ensure_ascii=False, indent=1) + "\n")
-            posts += 1
+        for batch in _batches_of(con, username):
+            files: dict[str, list[str]] = retention.media_files(
+                con, [sqlrows.must_str(r, "id") for r in batch]
+            )
+            for row in batch:
+                post: ExportedPost = _exported(roots, row, files.get(sqlrows.must_str(row, "id"), []))
+                relative: Path = Path("data", safe_name(username), safe_name(post["id"]) + ".json")
+                _write(root, relative, json.dumps(post, ensure_ascii=False, indent=1) + "\n")
+                posts += 1
     if html:
         _write_site(root)
     return {"posts": posts, "accounts": len(usernames)}

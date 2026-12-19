@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from instadroid import config, device, diagnostics, uidevice
 
-from tests.fakedevice import FakeDevice, FakeSelector, Out, hierarchy, node
+from tests.fakedevice import FakeDevice, hierarchy, node
 
 
 def test_dump_debug_does_not_raise_on_a_write_failure(
@@ -24,17 +24,11 @@ def test_dump_debug_does_not_raise_on_a_write_failure(
 def test_launch_app_falls_back_to_monkey_launch_without_recursing_forever() -> None:
     # resolve-activity failing used to recurse into _launch_app itself instead of falling back,
     # which is unbounded recursion, not a fallback.
-    class NoResolveDevice(FakeDevice):
-        def __init__(self) -> None:
-            super().__init__({}, "launcher", shell_replies={"": RuntimeError("resolve-activity unavailable")})
-            self.app_start_calls: list[tuple[str, str | None, bool | None]] = []
-
-        def app_start(self, package_name: str, activity: str | None = None, stop: bool = False) -> None:
-            self.app_start_calls.append((package_name, activity, stop))
-
-    d: NoResolveDevice = NoResolveDevice()
+    d: FakeDevice = FakeDevice(
+        {}, "launcher", shell_replies={"": RuntimeError("resolve-activity unavailable")}
+    )
     device.launch_app(d)  # must not raise RecursionError
-    assert d.app_start_calls == [(config.IG_PKG, None, False)]
+    assert d.launches == [(config.IG_PKG, None)]
 
 
 def test_device_snapshot_tolerates_shell_failures() -> None:
@@ -50,18 +44,11 @@ def test_device_snapshot_tolerates_shell_failures() -> None:
 
 
 def test_device_snapshot_reads_its_properties_in_one_shell() -> None:
-    class Counting(FakeDevice):
-        shells: int = 0
-
-        def shell(self, cmdargs: str | list[str], timeout: float = 60) -> Out:
-            self.shells += isinstance(cmdargs, str)
-            return super().shell(cmdargs, timeout)
-
-    d: Counting = Counting({}, "launcher")
+    d: FakeDevice = FakeDevice({}, "launcher")
     del d.props["ro.product.name"]  # an unset property keeps its place, and the fallback answers
     d.props["ro.build.product"] = "fallback"
     snapshot: device.DeviceSnapshot = device.device_snapshot(d)
-    assert d.shells == 1
+    assert len([trip for trip in d.shell_trips if trip.startswith("getprop")]) == 1
     assert snapshot.get("android_release") == "13" and snapshot.get("android_sdk") == "33"
     assert snapshot.get("device_product") == "fallback"
 
@@ -76,20 +63,9 @@ def test_match_keeps_list_order_whatever_the_screen_order() -> None:
 
 
 def test_match_waits_for_all_candidates_in_one_query() -> None:
-    waits: list[float] = []
-
-    class Waiting(FakeSelector):
-        def exists(self, timeout: float = 0) -> bool:
-            waits.append(timeout)
-            return super().exists(timeout)
-
-    class WaitingDevice(FakeDevice):
-        def __call__(self, **kwargs: str | list[str]) -> FakeSelector:
-            return Waiting(self, kwargs)
-
-    d: FakeDevice = WaitingDevice({"s": hierarchy()}, "s")
+    d: FakeDevice = FakeDevice({"s": hierarchy()}, "s")
     assert device.match(d, "text", ["a", "b", "c"], 0.5) is None
-    assert waits == [1.5]
+    assert d.waits == [1.5]
 
 
 def test_match_with_no_candidates_finds_nothing_even_on_an_empty_label() -> None:
@@ -116,19 +92,10 @@ def test_first_returns_a_selector_for_the_candidate_found() -> None:
 
 
 def test_by_id_keeps_the_anchoring_it_is_asked_for() -> None:
-    class Recording(FakeDevice):
-        def __init__(self) -> None:
-            super().__init__({}, "launcher")
-            self.selectors: list[dict[str, str | list[str]]] = []
-
-        def __call__(self, **kwargs: str | list[str]) -> FakeSelector:
-            self.selectors.append(kwargs)
-            return super().__call__(**kwargs)
-
-    d: Recording = Recording()
+    d: FakeDevice = FakeDevice({}, "launcher")
     device.by_id(d, "home_tab_id")
     device.by_id(d, "home_tab_id", anchored=True, text="x")
-    assert d.selectors == [
+    assert d.queries == [
         {"resourceIdMatches": ".*:id/feed_tab"},
         {"resourceIdMatches": ".*:id/feed_tab$", "text": "x"},
     ]

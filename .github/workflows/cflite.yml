@@ -17,11 +17,9 @@ on:
     branches: [main, dev]
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
-      # parsing.py and what it imports from this repository
-      - "app/instadroid/parsing.py"
-      - "app/instadroid/common.py"
-      - "app/instadroid/config.py"
-      - "app/instadroid/versioning.py"
+      # the packages parsing.py and what it imports live in, whole, so a new import needs no edit here
+      - "app/instadroid/**"
+      - "app/shared/**"
       - "app/igprofiles/**"
       - "app/requirements.txt"
       - "tests/fuzz/**"

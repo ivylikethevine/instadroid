@@ -9,14 +9,15 @@ from shared import sqlrows
 from shared.sqlrows import SqlValue
 
 from tests.deviceflows import (
-    CAPTION,
+    TOP_PERMALINK,
     TOP_URL,
     copy_link,
     feed_cards,
     feed_device,
     following_screen,
+    following_top_card_id,
+    photo_card,
     run_caps,
-    top_card_id,
 )
 from tests.fakedevice import FakeDevice, Node, node
 from tests.support import fetch_row, insert_post, row_dict
@@ -25,7 +26,6 @@ pytestmark: pytest.MarkDecorator = pytest.mark.usefixtures("fast_offline")
 
 LONG: str = "A caption long enough to be cut short in the feed, with more words after the cut"
 COLLAPSED: str = "someone_nice A caption long enough… more"
-PERMALINK: str = "https://www.instagram.com/reel/TOP123/"
 TOP_CAPTION: str = "Top card caption, and the rest of it"
 
 
@@ -33,22 +33,6 @@ TOP_CAPTION: str = "Top card caption, and the rest of it"
 def one_screen(monkeypatch: pytest.MonkeyPatch) -> None:
     """A run over the first Following screen only: no stories, no scroll."""
     run_caps(monkeypatch, stories=0, scrolls=1)
-
-
-def _card(text: str, *, header: bool = True, goto: str | None = None, share: str = "share_top") -> list[Node]:
-    """A photo card by someone_nice with this caption text, its header on screen or scrolled off."""
-    head: list[Node] = [
-        node(
-            "row_feed_profile_header",
-            desc="someone_nice posted a photo 3 hours ago",
-            bounds=(0, 300, 1080, 437),
-        )
-    ]
-    return (head if header else []) + [
-        node("row_feed_photo_imageview", desc="Photo by Someone Nice, 5 likes", bounds=(0, 437, 1080, 1500)),
-        node("row_feed_button_share", bounds=(390, 1500, 453, 1621), goto=share),
-        node(cls=CAPTION, text=text, bounds=(32, 1630, 1080, 1700), goto=goto),
-    ]
 
 
 def _device(cards: list[Node], expanded: list[Node] | None = None) -> FakeDevice:
@@ -72,12 +56,15 @@ def _post(con: sqlite3.Connection, post_id: str = "TOP123") -> dict[str, SqlValu
 
 
 def _expanding_device() -> FakeDevice:
-    return _device(_card(COLLAPSED, goto="expanded"), _card(f"someone_nice {LONG}", share="share_expanded"))
+    return _device(
+        photo_card(COLLAPSED, caption_goto="expanded"),
+        photo_card(f"someone_nice {LONG}", share="share_expanded"),
+    )
 
 
 def test_a_card_is_not_captured_again_once_its_caption_is_expanded(con: sqlite3.Connection) -> None:
     d: FakeDevice = _expanding_device()
-    collapsed: str = _hash(_card(COLLAPSED))
+    collapsed: str = _hash(photo_card(COLLAPSED))
 
     stats: scrape.RunStats = scrape.scrape_once(d, con)
 
@@ -92,7 +79,7 @@ def test_a_card_is_not_captured_again_once_its_caption_is_expanded(con: sqlite3.
 def test_a_later_run_recognises_the_post_under_either_caption_form(con: sqlite3.Connection) -> None:
     scrape.scrape_once(_expanding_device(), con)
     cards: list[Node]
-    for cards in (_card(COLLAPSED), _card(f"someone_nice {LONG}")):
+    for cards in (photo_card(COLLAPSED), photo_card(f"someone_nice {LONG}")):
         d: FakeDevice = _device(cards)
         assert scrape.scrape_once(d, con)["new"] == 0
         assert "share_top" not in d.history  # recognised from the hash alone
@@ -101,15 +88,15 @@ def test_a_later_run_recognises_the_post_under_either_caption_form(con: sqlite3.
 
 def test_a_card_with_no_date_is_matched_to_its_stored_post_by_caption(con: sqlite3.Connection) -> None:
     insert_post(
-        con, "TOP123", username="someone_nice", caption=LONG, days_old=0, h="stored-key", url=PERMALINK
+        con, "TOP123", username="someone_nice", caption=LONG, days_old=0, h="stored-key", url=TOP_PERMALINK
     )
-    d: FakeDevice = _device(_card(f"someone_nice {LONG}", header=False))
+    d: FakeDevice = _device(photo_card(f"someone_nice {LONG}", header=False))
 
     stats: scrape.RunStats = scrape.scrape_once(d, con)
 
     assert stats["new"] == 0 and "share_top" not in d.history  # no crop, no share sheet
     stored: dict[str, SqlValue] = _post(con)
-    assert (stored["hash"], stored["alt_hash"]) == (_hash(_card(f"someone_nice {LONG}")), "stored-key")
+    assert (stored["hash"], stored["alt_hash"]) == (_hash(photo_card(f"someone_nice {LONG}")), "stored-key")
     assert sqlrows.scalar(con.execute("SELECT COUNT(*) FROM posts")) == 1
 
 
@@ -117,7 +104,7 @@ def test_a_header_less_card_with_no_date_and_no_permalink_is_not_stored(
     con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(config, "PERMALINK_RETRIES", 0)
-    d: FakeDevice = _device(_card(f"someone_nice {LONG}", header=False, share="share_noclip"))
+    d: FakeDevice = _device(photo_card(f"someone_nice {LONG}", header=False, share="share_noclip"))
 
     stats: scrape.RunStats = scrape.scrape_once(d, con)
 
@@ -130,7 +117,7 @@ def test_a_header_less_card_with_no_date_and_no_permalink_is_not_stored(
 def test_the_same_shortcode_twice_is_the_same_post_copied_again(con: sqlite3.Connection) -> None:
     """The clipboard still holds the link the last run ended on, and this run's first card is that
     post under a hash nobody stored: Copy link "repeats", and the stored row says why."""
-    insert_post(con, "TOP123", username="someone_nice", caption=TOP_CAPTION, h="stale", url=PERMALINK)
+    insert_post(con, "TOP123", username="someone_nice", caption=TOP_CAPTION, h="stale", url=TOP_PERMALINK)
     d: FakeDevice = feed_device()
     d.clipboard, d.clipboard_settable = TOP_URL, False
 
@@ -138,7 +125,7 @@ def test_the_same_shortcode_twice_is_the_same_post_copied_again(con: sqlite3.Con
 
     assert stats["metrics"].get("link_clipboard_failures") == 0
     stored: dict[str, SqlValue] = _post(con)
-    assert (stored["hash"], stored["alt_hash"]) == (top_card_id(feed_device(start="following")), "stale")
+    assert (stored["hash"], stored["alt_hash"]) == (following_top_card_id(), "stale")
     assert sqlrows.scalar(con.execute("SELECT COUNT(*) FROM posts WHERE username='someone_nice'")) == 1
 
 
@@ -172,7 +159,7 @@ def test_a_repeated_shortcode_stored_for_another_caption_is_a_clipboard_failure(
         caption="Something else entirely",
         days_old=9,
         h="stale",
-        url=PERMALINK,
+        url=TOP_PERMALINK,
     )
     d: FakeDevice = feed_device()
     d.clipboard, d.clipboard_settable = TOP_URL, False
@@ -190,7 +177,7 @@ def test_same_caption_accepts_a_collapsed_start_and_a_placeholder() -> None:
 
 
 def test_a_stored_post_back_under_another_username_is_a_suspected_rename(con: sqlite3.Connection) -> None:
-    insert_post(con, "TOP123", username="former_name", caption=TOP_CAPTION, h="old", url=PERMALINK)
+    insert_post(con, "TOP123", username="former_name", caption=TOP_CAPTION, h="old", url=TOP_PERMALINK)
     d: FakeDevice = feed_device()
 
     stats: scrape.RunStats = scrape.scrape_once(d, con)
@@ -206,7 +193,7 @@ def test_a_stored_post_back_under_another_username_is_a_suspected_rename(con: sq
 
 
 def test_a_post_two_accounts_share_is_not_a_rename(con: sqlite3.Connection) -> None:
-    insert_post(con, "TOP123", username="former_name", caption=TOP_CAPTION, h="old", url=PERMALINK)
+    insert_post(con, "TOP123", username="former_name", caption=TOP_CAPTION, h="old", url=TOP_PERMALINK)
     d: FakeDevice = feed_device()
     shared: Node = node(
         cls="android.widget.Button", text="former_name and someone_nice", bounds=(0, 289, 1080, 290)
@@ -221,7 +208,7 @@ def test_a_post_two_accounts_share_is_not_a_rename(con: sqlite3.Connection) -> N
 
 def _suspect(con: sqlite3.Connection) -> None:
     """One run that sees stored post TOP123, former_name's, under someone_nice."""
-    insert_post(con, "TOP123", username="former_name", caption=TOP_CAPTION, h="old", url=PERMALINK)
+    insert_post(con, "TOP123", username="former_name", caption=TOP_CAPTION, h="old", url=TOP_PERMALINK)
     scrape.scrape_once(feed_device(), con)
     assert db.rename_candidates(con) == [("former_name", "someone_nice", 1)]
 

@@ -18,10 +18,10 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import igprofiles
-from igprofiles.base import Selectors, SelectorValue
+from igprofiles.base import Selectors, SelectorValue, match_kind
+from igprofiles.screens import INSTAGRAM_ID_PREFIX
 
 _ID: re.Pattern[str] = re.compile(r"^\s*resource 0x[0-9a-f]+ id/(\S+)", re.MULTILINE)
-_OWN: str = "com.instagram.android:id/"
 LISTED: int = 40  # added or removed ids shown by name; the rest are counted
 
 
@@ -37,10 +37,12 @@ def selector_ids(selectors: Selectors) -> dict[str, tuple[str, ...]]:
     key: str
     value: SelectorValue
     for key, value in selectors.items():
-        if key.endswith(("_id", "_ids")) and isinstance(value, (str, list, tuple)):
+        if match_kind(key) == "id" and isinstance(value, (str, list, tuple)):
             names: list[str] = [value] if isinstance(value, str) else list(value)
             own: tuple[str, ...] = tuple(
-                n.removeprefix(_OWN) for n in names if ":" not in n.removeprefix(_OWN)
+                n.removeprefix(INSTAGRAM_ID_PREFIX)
+                for n in names
+                if ":" not in n.removeprefix(INSTAGRAM_ID_PREFIX)
             )
             if own:
                 found[key] = own

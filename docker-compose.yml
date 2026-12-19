@@ -115,11 +115,8 @@ services:
     memswap_limit: 256m
     cpus: 1.5
     # No healthcheck here: the image's HEALTHCHECK (app/Dockerfile) probes /health. Docker only marks
-    # the container unhealthy; it doesn't restart it.
-    # Optional Docker secret instead of IG_PASSWORD in .env: create the file (readable by uid 1000),
-    # uncomment this and the top-level `secrets:` at the end, and set
-    # IG_PASSWORD_FILE=/run/secrets/ig_password in .env.
-    # secrets: [ig_password]
+    # the container unhealthy; it doesn't restart it. A Docker secret for the password goes in an
+    # override file (README, First-time setup).
 
   freshrss:
     image: freshrss/freshrss:1.30.0-alpine@sha256:fcff0b573f2bf3aff375c7de08e26588d752a63094e161b3276ec26736ce17fd
@@ -143,9 +140,10 @@ services:
     volumes:
       - ./local/data/freshrss/data:/var/www/FreshRSS/data
       - ./local/data/freshrss/extensions:/var/www/FreshRSS/extensions
+    # Up once the web server runs, which the image's entrypoint starts after preparing the data directory
+    # (scripts/freshrss-setup.sh waits for it).
+    healthcheck:
+      test: ["CMD", "pgrep", "httpd"]
+      interval: 5s
+      start_period: 60s
     mem_limit: 512m
-
-# Goes with the app service's commented `secrets:` above.
-# secrets:
-#   ig_password:
-#     file: ./local/secrets/ig_password

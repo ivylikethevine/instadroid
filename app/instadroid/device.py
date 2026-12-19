@@ -6,7 +6,7 @@ import os
 import random
 import re
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypedDict
@@ -19,7 +19,7 @@ from shared import env
 from uiautomator2.exceptions import DeviceError as U2DeviceError
 
 from . import config, recording, tune, uidevice, versioning
-from .common import log
+from .common import log, utc_stamp
 from .versioning import SELECTORS, versioned
 
 
@@ -59,47 +59,53 @@ _TRANSIENT: tuple[
 ] = (DeviceNotReady, adbutils.AdbError, adbutils.AdbTimeout, U2DeviceError)
 
 
-def transient_error_names() -> set[str]:
-    """Class names is_transient() accepts, subclasses included, for matching a stored runs.error
-    (which is repr(exception), so it starts with the class name)."""
-
-    def walk(cls: type[BaseException]) -> Iterator[type[BaseException]]:
-        yield cls
-        sub: type[BaseException]
-        for sub in cls.__subclasses__():
-            yield from walk(sub)
-
-    return {c.__name__ for base in _TRANSIENT for c in walk(base)}
-
-
-# Readings remembered per connection (see the two functions below), keyed on the device object itself
-# (weakly, so a finished run's connection, or a test's fake device, takes its entries with it).
+# Readings remembered per connection (see the functions below), keyed on the connection itself (weakly,
+# so a finished run's connection, or a test's fake device, takes its entries with it). A recording of
+# the run shares its device's (_conn()).
 _window_sizes: WeakKeyDictionary[uidevice.Device, tuple[int, int]] = WeakKeyDictionary()
 _ig_versions: WeakKeyDictionary[uidevice.Device, str | None] = WeakKeyDictionary()
+_activities: WeakKeyDictionary[uidevice.Device, str] = WeakKeyDictionary()
+
+
+def _conn(d: uidevice.Device) -> uidevice.Device:
+    """The connection `d` is: the device itself, or the one a recording passes its calls on to."""
+    return d.wrapped if isinstance(d, recording.Recorder) else d
 
 
 def window_size(d: uidevice.Device) -> tuple[int, int]:
     """d.window_size(), read once per connection: uiautomator2 runs two shell commands for it, and
     redroid's resolution and rotation are fixed."""
     size: tuple[int, int] | None
-    if (size := _window_sizes.get(d)) is None:
-        size = _window_sizes[d] = d.window_size()
+    if (size := _window_sizes.get(_conn(d))) is None:
+        size = _window_sizes[_conn(d)] = d.window_size()
     return size
 
 
 def instagram_version(d: uidevice.Device, *, fresh: bool = False) -> str | None:
     """The installed Instagram versionName, or None if it isn't installed or adb misbehaves. The
     `dumpsys package` behind it is large, so a successful read is remembered for the connection;
-    `fresh` reads again (install.py, after installing)."""
-    if not fresh and d in _ig_versions:
-        return _ig_versions[d]
+    `fresh` reads again (install.py, after installing), and forgets the launch activity too."""
+    key: uidevice.Device = _conn(d)
+    if fresh:
+        _activities.pop(key, None)
+    elif key in _ig_versions:
+        return _ig_versions[key]
     try:
         output: str = d.shell(["dumpsys", "package", config.IG_PKG]).output or ""
     except Exception:
         return None
     version: str | None
-    version = _ig_versions[d] = parse_version_name(output)
+    version = _ig_versions[key] = parse_version_name(output)
     return version
+
+
+def is_installed(d: uidevice.Device) -> bool:
+    """Whether Instagram is installed, from `pm path`, which lists its APKs. Not app_list(): that goes
+    through uiautomator2's own service, which has answered wrongly while the device was still settling."""
+    try:
+        return "package:" in (d.shell(["pm", "path", config.IG_PKG]).output or "")
+    except Exception:
+        return False
 
 
 def parse_version_name(dumpsys: str) -> str | None:
@@ -150,14 +156,9 @@ def connect_device() -> uidevice.Device:
     tune.tune_device(d)  # once per process; a no-op on an already-tuned device
     versioning.activate_profile(instagram_version(d))
     if config.RECORD_DIR:
-        tape: Path = Path(config.RECORD_DIR) / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        tape: Path = Path(config.RECORD_DIR) / utc_stamp()
         log("recording this run to", tape)
-        recorder: recording.Recorder = recording.Recorder(d, tape)
-        # The caches are keyed on the device object, so the wrapper inherits what was read above.
-        _window_sizes[recorder] = window_size(d)
-        if d in _ig_versions:
-            _ig_versions[recorder] = _ig_versions[d]
-        return recorder
+        return recording.Recorder(d, tape)
     return d
 
 
@@ -169,12 +170,16 @@ def launch_app(d: uidevice.Device) -> None:
     icon themes (`.activity.MainTabActivity.kpop`, `.flame`, `.slime`, ...), and category-based
     resolution (`am start -c LAUNCHER` too) can't disambiguate them. `pm resolve-activity` returns
     the one actually enabled, so start that explicit component instead — falling back to monkey
-    only if resolution itself fails."""
+    only if resolution itself fails. The activity is resolved once per connection and install."""
+    key: uidevice.Device = _conn(d)
     try:
-        out: str = d.shell(["cmd", "package", "resolve-activity", "--brief", config.IG_PKG]).output
-        activity: str = out.strip().splitlines()[-1].split("/", 1)[1]
+        activity: str | None = _activities.get(key)
+        if activity is None:
+            out: str = d.shell(["cmd", "package", "resolve-activity", "--brief", config.IG_PKG]).output
+            activity = _activities[key] = out.strip().splitlines()[-1].split("/", 1)[1]
         d.app_start(config.IG_PKG, activity=activity, stop=False)
     except Exception as e:
+        _activities.pop(key, None)
         log(f"WARN: resolve-activity failed ({e!r}); falling back to monkey launch")
         d.app_start(config.IG_PKG, stop=False)
 

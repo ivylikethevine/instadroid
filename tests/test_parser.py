@@ -10,9 +10,9 @@ from instadroid import capture, common, config, device, parsing, stories, versio
 from PIL import Image, ImageFile
 
 from tests.fakedevice import hierarchy, node
-from tests.support import FEED_445
+from tests.support import FEED_445_XML
 
-FIXTURE: str = FEED_445.read_text()
+FIXTURE: str = FEED_445_XML
 
 
 def test_parse_hierarchy_finds_both_cards_and_skips_sponsored() -> None:
@@ -137,7 +137,7 @@ def test_a_genuinely_different_off_screen_card_is_not_merged_into_the_next_heade
 def test_post_id_is_the_same_truncated_and_expanded() -> None:
     """The bug from the 446 validation run: a card hashed once truncated and again after its caption
     was expanded, so the same post was processed twice in one run."""
-    truncated: parsing.Post = parsing._new_post("u", "photo", "", "", 0)
+    truncated: parsing.Post = parsing.new_post("u", "photo", "", "", 0)
     truncated["caption"], truncated["caption_truncated"] = (
         "A long first line that Instagram cuts off after two…",
         True,
@@ -160,7 +160,7 @@ def test_post_id_is_the_same_truncated_and_expanded() -> None:
 
 
 def test_post_id_ignores_counts_dates_and_kind() -> None:
-    base: parsing.Post = parsing._new_post("u", "photo", "", "", 0)
+    base: parsing.Post = parsing.new_post("u", "photo", "", "", 0)
     base["alt"] = "Photo 1 of 3 by U, 5 likes, 2 comments"
     later: parsing.Post = base.copy()
     later["kind"], later["alt"] = "carousel", "Photo 2 of 3 by U, 9 likes, 4 comments"

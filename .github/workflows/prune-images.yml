@@ -47,7 +47,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts/prune_untagged_images.sh
+          sparse-checkout: |
+            .github/scripts/prune_untagged_images.sh
+            .github/scripts/lib.sh
           sparse-checkout-cone-mode: false
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
@@ -62,6 +64,7 @@ jobs:
           DELETE: ${{ github.event_name == 'schedule' || inputs.delete }}
         run: |
           set -uo pipefail
+          source .github/scripts/lib.sh
           args=("$IMAGE")
           [ "$DELETE" != true ] || args=(--delete "$IMAGE")
           rc=0
@@ -69,8 +72,6 @@ jobs:
           {
             echo "### Untagged versions of \`ghcr.io/${IMAGE,,}\`"
             echo
-            echo '```'
-            cat "$RUNNER_TEMP/prune.txt"
-            echo '```'
+            _ci_fenced "$RUNNER_TEMP/prune.txt"
           } >>"$GITHUB_STEP_SUMMARY"
           exit "$rc"

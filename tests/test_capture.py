@@ -9,21 +9,40 @@ from instadroid import (
     config,
     db,
     parsing,
+    retention,
     stories,
 )
-from PIL import Image, ImageDraw, ImageFile, ImageOps
+from PIL import Image, ImageFile
 from shared import sqlrows
 
-from tests.deviceflows import CAPTION, TOP_URL, feed_device, following_screen, top_card, top_card_id
-from tests.fakedevice import HEIGHT, WIDTH, FakeDevice, FakeSelector, Node, hierarchy, node
+from tests.deviceflows import (
+    CAPTION,
+    TOP_PERMALINK,
+    TOP_URL,
+    copy_link,
+    feed_device,
+    following_screen,
+    photo_card,
+    story_frame,
+    top_card,
+    top_card_id,
+)
+from tests.fakedevice import HEIGHT, WIDTH, FakeDevice, Node, hierarchy, node
 
 pytestmark: pytest.MarkDecorator = pytest.mark.usefixtures("fast_offline")
 
 
 def test_fetch_permalink_copies_and_canonicalises_the_link() -> None:
     d: FakeDevice = feed_device(start="following")
-    assert capture.fetch_permalink(d, top_card_id(d)) == ("https://www.instagram.com/reel/TOP123/", None)
+    assert capture.fetch_permalink(d, top_card_id(d)) == (TOP_PERMALINK, None)
     assert d.screen == "following"
+    assert capture.left_on_feed() is True
+
+
+def test_fetch_permalink_closes_a_sheet_left_open_first() -> None:
+    d: FakeDevice = feed_device(start="share_other")  # another card's sheet, still open
+    assert capture.fetch_permalink(d, top_card_id(d)) == (TOP_PERMALINK, None)
+    assert d.presses[0] == "back"
 
 
 def test_fetch_permalink_reports_a_sheet_that_never_opens(fast_offline: Path) -> None:
@@ -35,15 +54,10 @@ def test_fetch_permalink_reports_a_sheet_that_never_opens(fast_offline: Path) ->
 
 def test_fetch_permalink_reports_where_it_left_the_device() -> None:
     d: FakeDevice = feed_device(start="following")
-    capture.fetch_permalink(d, top_card_id(d))
-    assert capture.left_on_feed() is True
-    capture.fetch_permalink(d, "no-such-card")
+    assert capture.fetch_permalink(d, "no-such-card") == (None, "sheet")  # the card is gone
     assert capture.left_on_feed() is None  # returned before opening a sheet: it never looked
-    d = feed_device(start="following")
     d.screens["profile"] = hierarchy(node(text="Edit profile"))  # the tap lands off the feed, for good
-    d.screens["share_top"] = following_screen(
-        sheet=node(desc="Copy link", bounds=(0, 2240, 1080, 2330), clip=TOP_URL, goto="profile")
-    )
+    d.screens["share_top"] = following_screen(sheet=copy_link(TOP_URL, goto="profile"))
     capture.fetch_permalink(d, top_card_id(d))
     assert capture.left_on_feed() is False
 
@@ -53,24 +67,20 @@ def test_fetch_permalink_reports_a_clipboard_that_never_updates() -> None:
     assert capture.fetch_permalink(d, top_card_id(d)) == (None, "clipboard")
 
 
-def test_fetch_permalink_reports_the_previous_posts_link_as_a_repeat(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_fetch_permalink_reports_the_previous_posts_link_as_a_repeat() -> None:
     """With a clipboard that can't be emptied, the last link handed out is all there is to compare with."""
-    monkeypatch.setattr(capture, "_last_code", capture.permalink_code(TOP_URL))
     d: FakeDevice = feed_device(start="following")
     d.clipboard, d.clipboard_settable = TOP_URL, False
-    assert capture.fetch_permalink(d, top_card_id(d)) == ("https://www.instagram.com/reel/TOP123/", "repeat")
+    capture.reset_last_url(d)
+    assert capture.fetch_permalink(d, top_card_id(d)) == (TOP_PERMALINK, "repeat")
 
 
-def test_the_link_already_on_the_clipboard_is_fresh_once_the_clipboard_was_emptied(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_the_link_already_on_the_clipboard_is_fresh_once_the_clipboard_was_emptied() -> None:
     """The same post copied again: its link was the last handed out and is still on the clipboard."""
-    monkeypatch.setattr(capture, "_last_code", capture.permalink_code(TOP_URL))
     d: FakeDevice = feed_device(start="following")
     d.clipboard = TOP_URL
-    assert capture.fetch_permalink(d, top_card_id(d)) == ("https://www.instagram.com/reel/TOP123/", None)
+    capture.reset_last_url(d)
+    assert capture.fetch_permalink(d, top_card_id(d)) == (TOP_PERMALINK, None)
 
 
 def test_copy_link_is_tapped_again_and_emptying_stops_when_nothing_arrives(
@@ -82,23 +92,18 @@ def test_copy_link_is_tapped_again_and_emptying_stops_when_nothing_arrives(
     assert capture.fetch_permalink(d, top_card_id(d)) == (None, "clipboard")
     out: str = capsys.readouterr().out
     assert "tapping it again" in out and "not emptying it again this run" in out
-    assert d.taps.count((540, 2285)) == 2 and not capture._clearing
+    assert d.taps.count((540, 2285)) == 2
     d.clipboard = TOP_URL  # with emptying off, a link still there is compared with the last one handed out
-    assert capture.fetch_permalink(d, top_card_id(d)) == ("https://www.instagram.com/reel/TOP123/", "repeat")
+    assert capture.fetch_permalink(d, top_card_id(d)) == (TOP_PERMALINK, "repeat")
 
 
 def test_the_same_link_read_raw_and_trimmed_is_still_the_same_link() -> None:
     """Copy link yields TOP_URL (tracking parameters, trailing slash); the previous run left the trimmed
     form on the clipboard. They share a shortcode, so the new read is a repeat, not a fresh permalink."""
     d: FakeDevice = feed_device(start="following")
-    d.clipboard, d.clipboard_settable = "https://www.instagram.com/reel/TOP123/", False
+    d.clipboard, d.clipboard_settable = TOP_PERMALINK, False
     capture.reset_last_url(d)
-    assert capture._last_code == "TOP123"
-    assert capture.fetch_permalink(d, top_card_id(d)) == ("https://www.instagram.com/reel/TOP123/", "repeat")
-
-
-def test_fetch_permalink_when_the_card_is_gone() -> None:
-    assert capture.fetch_permalink(feed_device(start="following"), "no-such-card") == (None, "sheet")
+    assert capture.fetch_permalink(d, top_card_id(d)) == (TOP_PERMALINK, "repeat")
 
 
 def test_fetch_permalink_refuses_to_act_inside_a_stuck_sheet() -> None:
@@ -112,16 +117,7 @@ TRUNCATED: str = "someone_nice Short start… more"
 
 
 def _caption_card(text: str, goto: str | None = None) -> list[Node]:
-    return [
-        node(
-            "row_feed_profile_header",
-            desc="someone_nice posted a photo 3 days ago",
-            bounds=(0, 150, 1080, 289),
-        ),
-        node("row_feed_photo_imageview", desc="Photo by Someone Nice, 5 likes", bounds=(0, 289, 1080, 900)),
-        node("row_feed_button_share", bounds=(390, 900, 453, 1021)),
-        node(cls=CAPTION, text=text, bounds=(32, 1030, 1080, 1100), goto=goto),
-    ]
+    return photo_card(text, share=None, caption_goto=goto)
 
 
 def _caption_device(text: str = TRUNCATED, goto: str | None = None, **screens: str) -> FakeDevice:
@@ -156,41 +152,23 @@ def test_expand_caption_is_a_noop_for_a_caption_that_was_never_truncated() -> No
     assert d.taps == []  # nothing to tap
 
 
-_NOISE: Image.Image = Image.effect_noise((WIDTH // 8, HEIGHT // 8), 80)  # random, so generated once
+def test_a_recaptured_story_is_not_stored_twice(con: sqlite3.Connection) -> None:
+    assert stories.scrape_stories(feed_device(), con) == 1
 
-
-def _story_frame(seed: int, overlay: bool = False) -> Image.Image:
-    """A photo-like screenshot (noise), optionally with a bar drawn over its lower part, the way a
-    tooltip or reply box can differ between two captures of the same story."""
-    img: Image.Image = ImageOps.fit(_NOISE, (WIDTH, HEIGHT)).convert("RGB")
-    if seed:
-        img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-    if overlay:
-        ImageDraw.Draw(img).rectangle((100, HEIGHT - 400, WIDTH - 100, HEIGHT - 300), fill="white")
-    return img
-
-
-def test_a_recaptured_story_is_not_stored_twice() -> None:
-    con: sqlite3.Connection = db.db_init()
-    frame: Image.Image = _story_frame(0)
-    d: FakeDevice = feed_device(start="home")
-    d.screenshot = lambda: frame
-    assert stories.scrape_stories(d, con) == 1
-
-    d = feed_device(start="home")  # same unseen story next run, captured with an overlay on top
-    d.screenshot = lambda: _story_frame(0, overlay=True)
+    d: FakeDevice = feed_device()  # same unseen story next run, captured with an overlay on top
+    d.screenshot = lambda: story_frame(overlay=True)
     assert stories.scrape_stories(d, con) == 0
 
-    d = feed_device(start="home")  # a different frame from the same account is still new
-    d.screenshot = lambda: _story_frame(1)
+    d = feed_device()  # a different frame from the same account is still new
+    d.screenshot = lambda: story_frame(flipped=True)
     assert stories.scrape_stories(d, con) == 1
     assert sqlrows.scalar(con.execute("SELECT COUNT(*) FROM stories")) == 2
+    retention.prune_old_posts(con)  # the run's orphan sweep
     assert len(list((config.MEDIA_DIR / "stories").iterdir())) == 2  # discarded crops removed
 
 
-def test_a_blank_story_frame_is_discarded() -> None:
-    con: sqlite3.Connection = db.db_init()
-    d: FakeDevice = feed_device(start="home")
+def test_a_blank_story_frame_is_discarded(con: sqlite3.Connection) -> None:
+    d: FakeDevice = feed_device()
     d.screenshot = lambda: Image.new("RGB", (WIDTH, HEIGHT), (2, 2, 2))
     assert stories.scrape_stories(d, con) == 0
     assert sqlrows.scalar(con.execute("SELECT COUNT(*) FROM stories")) == 0
@@ -218,53 +196,37 @@ def test_each_media_format_writes_its_own_encoding_and_extension(
         assert img.format == pil_format
 
 
-def test_recapturing_an_avatar_in_a_new_format_drops_the_old_file() -> None:
+def test_recapturing_an_avatar_in_a_new_format_drops_the_old_file(con: sqlite3.Connection) -> None:
     avatars: Path = config.MEDIA_DIR / "avatars"
     avatars.mkdir(parents=True)
     (avatars / "old_user.jpg").write_bytes(b"old jpeg")  # captured before switching MEDIA_FORMAT
     d: FakeDevice = feed_device(start="older")
     header: str | None = parsing.parse_hierarchy(d.screens["older"])[0]["header_bounds"]
     assert header is not None
-    assert capture.capture_avatar(d, header, "old_user") == "avatars/old_user.webp"
+    avatar: str | None = capture.capture_avatar(d, header, "old_user")
+    assert avatar == "avatars/old_user.webp"
+    db.upsert_account(con, "old_user", avatar)
+    retention.prune_old_posts(con)  # the run's orphan sweep: no row names the old format's file
     assert sorted(f.name for f in avatars.iterdir()) == ["old_user.webp"]
 
 
 # --- a device that misbehaves mid-capture ---------------------------------------------------------
 
 
-def test_a_clipboard_that_cannot_be_read_is_treated_as_empty(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_a_clipboard_that_cannot_be_read_is_treated_as_empty(capsys: pytest.CaptureFixture[str]) -> None:
     d: FakeDevice = feed_device(start="following")
-    d.clipboard_error = RuntimeError("clipboard service unavailable")  # the Copy link tap still writes
-    monkeypatch.setattr(capture, "_last_code", "LEFTOVER")
+    d.clipboard = "https://www.instagram.com/p/LEFTOVER/"
     capture.reset_last_url(d)
-    assert capture._last_code == ""  # nothing to compare against: the first link read counts as fresh
+    d.clipboard_error = RuntimeError("clipboard service unavailable")  # the Copy link tap still writes
+    capture.reset_last_url(d)  # nothing to compare against: the first link read counts as fresh
     assert capture.fetch_permalink(d, top_card_id(d)) == (None, "clipboard")
     assert "clipboard read failed" in capsys.readouterr().out
     assert d.screen == "following"
 
 
-class _VanishingSelector(FakeSelector):
-    @property
-    def info(self) -> dict[str, dict[str, int]]:
-        raise LookupError("node vanished")
-
-
-class _VanishingSheetDevice(FakeDevice):
-    """The share sheet opens, but its Copy link node is gone by the time its bounds are read."""
-
-    def __call__(self, **kwargs: str | list[str]) -> FakeSelector:
-        if kwargs.get("description") == "Copy link":
-            return _VanishingSelector(self, kwargs)
-        return super().__call__(**kwargs)
-
-
 def test_fetch_permalink_reports_a_sheet_whose_copy_link_vanishes(capsys: pytest.CaptureFixture[str]) -> None:
-    base: FakeDevice = feed_device(start="following")
-    d: _VanishingSheetDevice = _VanishingSheetDevice(
-        base.screens, "following", back=base.back, scroll=base.scroll, hswipe=base.hswipe
-    )
+    d: FakeDevice = feed_device(start="following")
+    d.fail_info = ["Copy link"]  # the sheet opens, but its Copy link is gone by the time its bounds are read
     assert capture.fetch_permalink(d, top_card_id(d)) == (None, "sheet")
     assert d.screen == "following"  # the sheet was closed and the feed recovered
     assert "Copy link vanished" in capsys.readouterr().out

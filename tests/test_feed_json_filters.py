@@ -7,25 +7,23 @@ from fastapi.testclient import TestClient
 from httpx2 import Response
 from shared.jsonvalues import JSON
 
-from tests.feedclient import TWO_POSTS, make_app
-from tests.support import json_at, json_object
+from tests.feedclient import ACCOUNTS_TABLE, STORIES_TABLE, TWO_POSTS, make_app, shared_app
+from tests.support import json_at, json_items, json_object
 
-SEED_EXTRA: str = """
+THREE_POSTS: str = (
+    TWO_POSTS
+    + """
 INSERT INTO posts VALUES ('CAR', 'third', 'carousel', '3 days ago', 'Sale: 100% off_today', NULL,
     '2026-09-06T08:00:00+00:00', 'h3', 'https://www.instagram.com/p/CAR/', NULL,
     '2026-09-06T07:00:00+00:00');
 """
+)
 
 
-@pytest.fixture
-def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    return make_app(tmp_path, monkeypatch, TWO_POSTS + SEED_EXTRA)
-
-
-def _items(r: Response) -> list[JSON]:
-    items: JSON = json_object(r)["items"]
-    assert isinstance(items, list)
-    return items
+@pytest.fixture(scope="module")
+def client(tmp_path_factory: pytest.TempPathFactory) -> TestClient:
+    """The feed server over three posts, for the tests that only read it."""
+    return shared_app(tmp_path_factory.mktemp("json"), THREE_POSTS)
 
 
 def _authors(client: TestClient, path: str = "/instagram.json", **params: str) -> list[JSON]:
@@ -33,7 +31,7 @@ def _authors(client: TestClient, path: str = "/instagram.json", **params: str) -
     assert r.status_code == 200, r.text
     names: list[JSON] = []
     item: JSON
-    for item in _items(r):
+    for item in json_items(r):
         authors: JSON = json_at(item, "authors")
         assert isinstance(authors, list)
         names.append(json_at(authors[0], "name"))
@@ -47,7 +45,7 @@ def test_json_feed_carries_the_atom_feeds_entries(client: TestClient) -> None:
     assert body["version"] == "https://jsonfeed.org/version/1.1"
     assert body["title"] == "Instagram — Following"
     assert body["feed_url"] == "http://feed.test/instagram.json"
-    first: JSON = _items(r)[0]
+    first: JSON = json_items(r)[0]
     assert json_at(first, "id") == "http://feed.test/post/ABC"
     assert json_at(first, "url") == "https://www.instagram.com/p/ABC/"
     assert json_at(first, "title") == "someone: Hi <there>"
@@ -68,11 +66,12 @@ def test_json_feed_for_one_account_links_its_profile(client: TestClient) -> None
 
 
 def test_json_feed_names_an_avatar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    seed: str = TWO_POSTS + (
-        "CREATE TABLE accounts (username TEXT PRIMARY KEY, account_id TEXT, avatar_file TEXT,"
-        " avatar_updated_at TEXT); INSERT INTO accounts VALUES ('someone', NULL, 'avatars/someone.webp', NULL);"
+    seed: str = (
+        TWO_POSTS
+        + ACCOUNTS_TABLE
+        + "INSERT INTO accounts (username, avatar_file) VALUES ('someone', 'avatars/someone.webp');"
     )
-    item: JSON = _items(make_app(tmp_path, monkeypatch, seed).get("/instagram.json"))[0]
+    item: JSON = json_items(make_app(tmp_path, monkeypatch, seed).get("/instagram.json"))[0]
     assert json_at(item, "authors") == [
         {
             "name": "someone",
@@ -83,14 +82,13 @@ def test_json_feed_names_an_avatar(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 def test_stories_json_feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    seed: str = """
-    CREATE TABLE stories (id TEXT PRIMARY KEY, username TEXT, media_file TEXT, kind TEXT,
-        posted_date TEXT, scraped_at TEXT);
-    INSERT INTO stories VALUES ('s1', 'alice', 'stories/s1.webp', 'story', '1h', '2026-09-08T08:00:00+00:00');
-    """
+    seed: str = (
+        STORIES_TABLE
+        + "INSERT INTO stories VALUES ('s1', 'alice', 'stories/s1.webp', 'story', '1h', '2026-09-08T08:00:00+00:00');"
+    )
     r: Response = make_app(tmp_path, monkeypatch, seed).get("/stories.json")
     assert json_object(r)["feed_url"] == "http://feed.test/stories.json"
-    item: JSON = _items(r)[0]
+    item: JSON = json_items(r)[0]
     assert json_at(item, "title") == "alice's story"
     assert json_at(item, "image") == "http://feed.test/media/stories/s1.webp"
     assert json_at(item, "date_published") == "2026-09-08T08:00:00+00:00"
@@ -117,17 +115,15 @@ def test_an_unknown_kind_is_refused(client: TestClient) -> None:
 
 
 def test_since_filter_reads_the_posted_time_in_the_tz_zone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    utc: TestClient = make_app(tmp_path, monkeypatch, TWO_POSTS + SEED_EXTRA)
-    assert _authors(utc, since="2026-09-07") == ["someone", "other"]
-    assert _authors(utc, since="2026-09-08T09:00:00+00:00") == ["someone"]
-    assert _authors(utc, since="2026-09-08T09:00:01Z") == []
-    assert utc.get("/instagram.xml", params={"since": "last week"}).status_code == 422
-    (tmp_path / "posts.sqlite").unlink()
-    pacific: TestClient = make_app(tmp_path, monkeypatch, TWO_POSTS + SEED_EXTRA, tz="America/Los_Angeles")
+    assert _authors(client, since="2026-09-07") == ["someone", "other"]
+    assert _authors(client, since="2026-09-08T09:00:00+00:00") == ["someone"]
+    assert _authors(client, since="2026-09-08T09:00:01Z") == []
+    assert client.get("/instagram.xml", params={"since": "last week"}).status_code == 422
+    pacific: TestClient = make_app(tmp_path, monkeypatch, THREE_POSTS, tz="America/Los_Angeles")
     # A time without an offset is in TZ's zone: 08:00 is before "other"'s 09:00 UTC, 08:00 PDT after it.
-    assert _authors(utc, since="2026-09-07T08:00") == ["someone", "other"]
+    assert _authors(client, since="2026-09-07T08:00") == ["someone", "other"]
     assert _authors(pacific, since="2026-09-07T08:00") == ["someone"]
 
 
@@ -150,5 +146,6 @@ def test_filters_with_no_posts_table_return_an_empty_feed(
 ) -> None:
     client: TestClient = make_app(tmp_path, monkeypatch, seed="")
     assert (
-        _items(client.get("/instagram.json", params={"kind": "photo", "since": "2026-01-01", "q": "x"})) == []
+        json_items(client.get("/instagram.json", params={"kind": "photo", "since": "2026-01-01", "q": "x"}))
+        == []
     )

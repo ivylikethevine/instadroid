@@ -1,0 +1,9 @@
+# The build context of the one image built from the repository root, .clusterfuzzlite/Dockerfile's (the app
+# image builds from app/, with app/.dockerignore). local/ holds this machine's data and caches, which can
+# run to gigabytes and include real account data; the rest is never read by the fuzz build. .git stays in,
+# for ClusterFuzzLite.
+local/
+docs/
+node_modules/
+**/__pycache__/
+**/.hypothesis/

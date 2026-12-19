@@ -3,70 +3,46 @@
 import sqlite3
 
 import pytest
-from instadroid import config, db
+from instadroid import db
 
 from tests.support import record_drift_baseline, record_run_ago
 
 
-@pytest.fixture(autouse=True)
-def min_baseline_runs(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(config, "SELECTOR_DRIFT_MIN_RUNS", 3)
+def _check(
+    con: sqlite3.Connection, cards: float, captioned: float, complete: float, baseline_runs: int = 10
+) -> str | None:
+    """check_selector_drift() at the shipped defaults, but for `baseline_runs`."""
+    return db.check_selector_drift(
+        con, cards, captioned, complete, baseline_runs=baseline_runs, min_runs=3, threshold=0.5
+    )
 
 
 def test_selector_drift_flags_a_drop_below_the_baseline(con: sqlite3.Connection) -> None:
     record_drift_baseline(con)
-
-    warning: str | None = db.check_selector_drift(
-        con, cards_per_screen=1.0, share_captioned=0.8, share_complete=0.9
-    )
-
-    assert warning is not None
-    assert "cards/screen" in warning
-    assert "1.00 vs 4.00 baseline (5 runs)" in warning
+    warning: str | None = _check(con, 1.0, 0.8, 0.9)
+    assert warning is not None and "cards/screen 1.00 vs 4.00 baseline (5 runs)" in warning
 
 
-def test_selector_drift_silent_when_in_line_with_baseline(con: sqlite3.Connection) -> None:
-    record_drift_baseline(con)
-
-    warning: str | None = db.check_selector_drift(
-        con, cards_per_screen=3.6, share_captioned=0.75, share_complete=0.85
-    )
-
-    assert warning is None
-
-
-def test_selector_drift_silent_with_too_few_baseline_runs(con: sqlite3.Connection) -> None:
-    record_drift_baseline(con, runs=2)
-
-    # Only 2 prior runs, below SELECTOR_DRIFT_MIN_RUNS — nothing to judge against yet.
-    warning: str | None = db.check_selector_drift(
-        con, cards_per_screen=0.0, share_captioned=0.0, share_complete=0.0
-    )
-
-    assert warning is None
-
-
-def test_selector_drift_ignores_failed_runs_in_the_baseline(con: sqlite3.Connection) -> None:
-    record_drift_baseline(con, runs=4)
-    # A failed run with no parse stats at all (error set, cards_per_screen NULL) must not count
-    # toward, or break, the baseline query.
-    record_run_ago(con, 0, error="DeviceNotReady")
-
-    warning: str | None = db.check_selector_drift(
-        con, cards_per_screen=3.6, share_captioned=0.75, share_complete=0.85
-    )
-
-    assert warning is None
-
-
-def test_selector_drift_disabled_when_baseline_runs_is_zero(
-    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("runs", "failed_run", "baseline_runs", "yields"),
+    [
+        (5, False, 10, (3.6, 0.75, 0.85)),
+        (2, False, 10, (0.0, 0.0, 0.0)),  # below min_runs: nothing to judge against yet
+        # A failed run has no parse stats (cards_per_screen NULL): it must not count toward, or break,
+        # the baseline query.
+        (4, True, 10, (3.6, 0.75, 0.85)),
+        (5, False, 0, (0.0, 0.0, 0.0)),
+    ],
+    ids=["in line with the baseline", "too few baseline runs", "failed runs ignored", "turned off"],
+)
+def test_selector_drift_stays_silent(
+    con: sqlite3.Connection,
+    runs: int,
+    failed_run: bool,
+    baseline_runs: int,
+    yields: tuple[float, float, float],
 ) -> None:
-    monkeypatch.setattr(config, "SELECTOR_DRIFT_BASELINE_RUNS", 0)
-    record_drift_baseline(con)
-
-    warning: str | None = db.check_selector_drift(
-        con, cards_per_screen=0.0, share_captioned=0.0, share_complete=0.0
-    )
-
-    assert warning is None
+    record_drift_baseline(con, runs=runs)
+    if failed_run:
+        record_run_ago(con, 0, error="DeviceNotReady")
+    assert _check(con, *yields, baseline_runs=baseline_runs) is None

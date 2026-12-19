@@ -21,6 +21,11 @@ def column_names(con: sqlite3.Connection, table: str) -> set[str]:
     return {must_str(r, "name") for r in fetch_all(con.execute(f"PRAGMA table_info({table})"))}
 
 
+def placeholders(n: int) -> str:
+    """`n` comma-separated `?` for an IN (...) list or a VALUES row."""
+    return ",".join("?" * n)
+
+
 def _item(row: _Row, key: int | str) -> object:
     """row[key] through sqlite3.Row's own lookup (case-insensitive for a name, done in C): IndexError
     for a column the row doesn't have."""

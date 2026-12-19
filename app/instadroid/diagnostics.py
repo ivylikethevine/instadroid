@@ -1,10 +1,11 @@
 """Debug artifacts: hierarchy/screenshot dumps, failure logcats, and their pruning."""
 
+import io
 import re
 import subprocess
 import time
+from collections import deque
 from collections.abc import Iterator
-from datetime import UTC, datetime
 from pathlib import Path
 
 from igprofiles.screens import screen_of_dump
@@ -12,7 +13,7 @@ from PIL import Image
 from shared.errors import short_error
 
 from . import adbcli, config, uidevice
-from .common import log
+from .common import data_lines, log, utc_stamp
 
 _captured: dict[str, int] = {}  # screen -> pairs saved to PROFILE_CAPTURE_DIR by this process
 # A dump is a `<stem>_hierarchy.xml` + `<stem>_screen.jpg` pair (see _write_pair()).
@@ -40,11 +41,7 @@ def prune_debug_dumps() -> None:
         old: Path
         for old in hierarchies[: -config.DEBUG_KEEP]:
             stem: str = old.name.removesuffix(HIERARCHY_SUFFIX)
-            doomed += [
-                old,
-                config.DEBUG_DIR / f"{stem}{SCREENSHOT_SUFFIX}",
-                config.DEBUG_DIR / f"{stem}_screen.png",
-            ]
+            doomed += [old, config.DEBUG_DIR / f"{stem}{SCREENSHOT_SUFFIX}"]
         doomed += sorted(config.DEBUG_DIR.glob("logcat_*.txt"), key=lambda p: p.stat().st_mtime)[
             : -config.DEBUG_KEEP
         ]
@@ -72,9 +69,7 @@ CRASH_SIGNATURES_FILE: Path = Path(__file__).with_name("crash_signatures.tsv")
 def load_crash_signatures(path: Path = CRASH_SIGNATURES_FILE) -> dict[str, str]:
     """{logcat text: fix} for the crash-loop signatures this project has actually hit, from the
     tab-separated table scripts/diagnose.sh reads too. Blank and `#` lines are skipped."""
-    rows: Iterator[list[str]] = (
-        line.split("\t", 1) for line in path.read_text().splitlines() if line and not line.startswith("#")
-    )
+    rows: Iterator[list[str]] = (line.split("\t", 1) for line in data_lines(path))
     return {row[0]: row[1] if len(row) > 1 else "" for row in rows}
 
 
@@ -99,14 +94,15 @@ _LOGCAT_PRIORITY: re.Pattern[str] = re.compile(
 
 def _filter_logcat(text: str) -> list[str]:
     """Error/fatal lines and known crash signatures from `logcat -v threadtime` output, last
-    LOGCAT_TAIL_LINES of them."""
-    kept: list[str] = []
+    LOGCAT_TAIL_LINES of them. Read a line at a time, keeping only those: the whole log is megabytes."""
+    kept: deque[str] = deque(maxlen=config.LOGCAT_TAIL_LINES if config.LOGCAT_TAIL_LINES > 0 else None)
     line: str
-    for line in text.splitlines():
+    for line in io.StringIO(text):
+        line = line.rstrip("\r\n")
         m: re.Match[str] | None = _LOGCAT_PRIORITY.match(line)
         if (m and m.group(1) in "EF") or _LOGCAT_SIGNATURES.search(line):
             kept.append(line)
-    return kept[-config.LOGCAT_TAIL_LINES :] if config.LOGCAT_TAIL_LINES > 0 else kept
+    return list(kept)
 
 
 def save_failure_logcat(error: str) -> Path | None:
@@ -125,7 +121,7 @@ def save_failure_logcat(error: str) -> Path | None:
         log("WARN: could not read logcat after the failure:", (out.stderr or "no output").strip()[:200])
         return None
     lines: list[str] = _filter_logcat(out.stdout)
-    path: Path = config.DEBUG_DIR / f"logcat_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}.txt"
+    path: Path = config.DEBUG_DIR / f"logcat_{utc_stamp()}.txt"
     header: list[str] = [
         f"# run failed: {short_error(error, 500) or '?'}",
         f"# adb logcat -d: error/fatal lines and known crash signatures, last {len(lines)} kept",

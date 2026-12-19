@@ -12,6 +12,7 @@ the table. Used by .github/workflows/new-builds.yml; never downloads an APK or t
 """
 
 import argparse
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -23,9 +24,10 @@ def newer_builds(listing: str, newest_validated: str | None) -> dict[int, str]:
     """{major: newest build} for every major version in `listing` above the newest validated build's."""
     floor: int = igprofiles.major_of(newest_validated) or 0
     newest: dict[int, str] = {}
-    build: str
-    for build in (m[0] for m in igprofiles.BUILD.finditer(listing)):
-        major: int = igprofiles.major_of(build) or 0
+    m: re.Match[str]
+    for m in igprofiles.BUILD.finditer(listing):
+        build: str = m[0]
+        major: int = int(m[1])
         if major > floor and (
             major not in newest or igprofiles.version_key(build) > igprofiles.version_key(newest[major])
         ):

@@ -3,25 +3,20 @@
 import os
 import subprocess
 from pathlib import Path
-from typing import NoReturn
 
 import adbutils
 import pytest
 from instadroid import (
     config,
-    device,
     diagnostics,
     scrape,
 )
 
-from tests.deviceflows import (
-    SAVE_FAILURE_LOGCAT,
-    StopLoop,
-    stop_after_first_sleep,
-)
-from tests.support import fake_run
+from tests.deviceflows import StopLoop, connect_raises, stop_at_first_wait
+from tests.fakeadb import AdbReply, FakeAdb
 
 pytestmark: pytest.MarkDecorator = pytest.mark.usefixtures("fast_offline")
+LOGCAT_ARGS: list[str] = ["logcat", "-d", "-v", "threadtime"]
 
 # --- failure logcat -------------------------------------------------------------------------------
 
@@ -49,13 +44,13 @@ def test_filter_logcat_keeps_errors_fatals_and_known_signatures(monkeypatch: pyt
     assert "WATCHDOG KILLING" in diagnostics._filter_logcat(LOGCAT)[-1]
 
 
-def test_save_failure_logcat_writes_a_filtered_file(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[list[str]] = fake_run(monkeypatch, stdout=LOGCAT)
-    path: Path | None = SAVE_FAILURE_LOGCAT(
+def test_save_failure_logcat_writes_a_filtered_file(fake_adb: FakeAdb) -> None:
+    fake_adb.replies["logcat"] = LOGCAT
+    path: Path | None = diagnostics.save_failure_logcat(
         "DeviceNotReady('could not bring com.instagram.android to the foreground')"
     )
     assert path is not None
-    assert calls == [["adb", "-s", config.ADB_ADDR, "logcat", "-d", "-v", "threadtime"]]
+    assert fake_adb.calls == [LOGCAT_ARGS]
     assert path.parent == config.DEBUG_DIR and path.name.startswith("logcat_") and path.suffix == ".txt"
     text: str = path.read_text()
     assert text.startswith("# run failed: DeviceNotReady('could not bring")
@@ -84,50 +79,48 @@ def test_crash_signature_table_skips_comments_and_blank_lines(tmp_path: Path) ->
     [
         (FileNotFoundError("adb"), "FileNotFoundError('adb')"),
         (subprocess.TimeoutExpired(["adb"], config.LOGCAT_TIMEOUT), "TimeoutExpired("),
-        (None, "error: device offline"),
+        (subprocess.CompletedProcess(["adb"], 1, "", "error: device offline"), "error: device offline"),
     ],
     ids=["missing", "hanging", "nonzero-exit"],
 )
 def test_save_failure_logcat_tolerates_an_unreachable_device_or_adb(
-    monkeypatch: pytest.MonkeyPatch,
+    fake_adb: FakeAdb,
     capsys: pytest.CaptureFixture[str],
-    failure: Exception | None,
+    failure: AdbReply,
     logged: str,
 ) -> None:
-    fake_run(monkeypatch, returncode=1, stderr="error: device offline", raises=failure)
-    assert SAVE_FAILURE_LOGCAT("AdbError('offline')") is None
+    fake_adb.replies["logcat"] = failure
+    assert diagnostics.save_failure_logcat("AdbError('offline')") is None
     assert f"could not read logcat after the failure: {logged}" in capsys.readouterr().out
     assert not config.DEBUG_DIR.exists()
 
 
 def test_save_failure_logcat_tolerates_an_unwritable_debug_dir(
-    fast_offline: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    fake_adb: FakeAdb, fast_offline: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     blocker: Path = fast_offline / "blocker"
     blocker.write_text("a file where DEBUG_DIR's parent should be")
     monkeypatch.setattr(config, "DEBUG_DIR", blocker / "debug")
-    fake_run(monkeypatch, stdout=LOGCAT)
-    assert SAVE_FAILURE_LOGCAT("AdbError('offline')") is None
+    fake_adb.replies["logcat"] = LOGCAT
+    assert diagnostics.save_failure_logcat("AdbError('offline')") is None
     assert "WARN: could not write the failure logcat: NotADirectoryError(" in capsys.readouterr().out
 
 
 def test_main_saves_a_logcat_only_for_device_failures(
-    monkeypatch: pytest.MonkeyPatch, no_real_logcat: list[str]
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def run_main_once(error: BaseException) -> None:
-        stop_after_first_sleep(monkeypatch)
-
-        def failing() -> NoReturn:
-            raise error
-
-        monkeypatch.setattr(device, "connect_device", failing)
-        with pytest.raises(StopLoop):
-            scrape.main()
-
-    run_main_once(adbutils.AdbError("device 127.0.0.1:5555 not online"))
-    assert len(no_real_logcat) == 1 and no_real_logcat[0].startswith("AdbError")
-    run_main_once(RuntimeError("Instagram wants a human"))
-    assert len(no_real_logcat) == 1  # a login challenge isn't a device failure
+    fake_adb.replies["logcat"] = LOGCAT
+    stop_at_first_wait(monkeypatch)
+    monkeypatch.setattr(config, "SCRAPE_ON_STARTUP", True)  # the second main() runs at once too
+    connect_raises(monkeypatch, adbutils.AdbError("device 127.0.0.1:5555 not online"))
+    with pytest.raises(StopLoop):
+        scrape.main()
+    assert fake_adb.calls == [LOGCAT_ARGS]
+    assert next(config.DEBUG_DIR.glob("logcat_*.txt")).read_text().startswith("# run failed: AdbError(")
+    connect_raises(monkeypatch, RuntimeError("Instagram wants a human"))
+    with pytest.raises(StopLoop):
+        scrape.main()
+    assert fake_adb.calls == [LOGCAT_ARGS]  # a login challenge isn't a device failure
 
 
 def test_failure_logcats_are_pruned_like_other_debug_files(monkeypatch: pytest.MonkeyPatch) -> None:

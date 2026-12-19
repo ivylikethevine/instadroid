@@ -14,9 +14,10 @@
 # and prints the archive's path. Run from the repository root.
 set -euo pipefail
 
-ref="${1:?usage: $0 <image>@sha256:<digest> <version> <out-dir>}"
-version="${2:?usage: $0 <image>@sha256:<digest> <version> <out-dir>}"
-out="${3:?usage: $0 <image>@sha256:<digest> <version> <out-dir>}"
+usage="usage: $0 <image>@sha256:<digest> <version> <out-dir>"
+ref="${1:?$usage}"
+version="${2:?$usage}"
+out="${3:?$usage}"
 
 if ! grep -Eq '^[a-z0-9./_-]+@sha256:[0-9a-f]{64}$' <<<"$ref"; then
   echo "release_bundle: '$ref' is not <image>@sha256:<64 hex digits>" >&2

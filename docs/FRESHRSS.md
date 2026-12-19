@@ -169,7 +169,7 @@ already there as they are.
 The same by hand, when the script doesn't fit:
 
 ```bash
-docker compose --profile freshrss up -d freshrss
+docker compose --profile freshrss up -d --wait freshrss   # waits for its healthcheck
 docker compose exec freshrss ./cli/do-install.php \
   --default-user <user> --auth-type form --db-type sqlite
 docker compose exec freshrss ./cli/create-user.php \

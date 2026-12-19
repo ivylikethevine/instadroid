@@ -3,7 +3,8 @@ carousel slides, avatars."""
 
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 from lxml import etree
@@ -38,9 +39,8 @@ def expand_caption(d: uidevice.Device, p: parsing.Post) -> str:
         except Exception as e:
             log(f"WARN: caption expand tap failed for {p['username']}:", repr(e))
             break
-        root: etree._Element = etree.fromstring(xml.encode())
         n: etree._Element
-        for n in root.iter("node"):
+        for n in parsing.nodes(xml):
             if n.get("class") != SELECTORS["caption_class"]:
                 continue
             cleaned: str = parsing.clean_caption(n.get("text") or "", p["username"])
@@ -64,7 +64,7 @@ def reset_last_url(d: uidevice.Device) -> None:
     """Start a run treating whatever is on the clipboard now as stale."""
     global _last_code, _clearing
     _clearing = True
-    current: str = ""
+    current: str
     try:
         current = d.clipboard or ""
     except Exception:
@@ -87,13 +87,16 @@ def left_on_feed() -> bool | None:
 
 def _leave_sheet(d: uidevice.Device) -> None:
     global _left_on_feed
-    navigation.close_sheets(d)
-    _left_on_feed = navigation.back_to_feed(d)
+    # close_sheets() True has just seen no sheet and Instagram in front: a feed showing is then all that
+    # back_to_feed() would check.
+    closed: bool = navigation.close_sheets(d)
+    _left_on_feed = (closed and navigation.on_feed(d)) or navigation.back_to_feed(d)
 
 
-def _card_on_screen(d: uidevice.Device, key: str) -> parsing.Post | None:
-    """The card with this post id in a new dump, or None."""
-    return next((p for p in parsing.parse_hierarchy(d.dump_hierarchy()) if parsing.post_id(p) == key), None)
+def _card_on_screen(d: uidevice.Device, key: str, xml: str | None = None) -> parsing.Post | None:
+    """The card with this post id in `xml`, else in a new dump, or None."""
+    shown: str = xml if xml is not None else d.dump_hierarchy()
+    return next((p for p in parsing.parse_hierarchy(shown) if parsing.post_id(p) == key), None)
 
 
 def _clear_clipboard(d: uidevice.Device) -> bool:
@@ -132,10 +135,15 @@ def fetch_permalink(d: uidevice.Device, post_hash: str) -> tuple[str | None, str
     land, or the same post copied again, which only the caller can tell apart."""
     global _clearing, _certain, _left_on_feed
     _certain, _left_on_feed = False, None
-    if not navigation.close_sheets(d):
-        log("WARN: a sheet is stuck open; skipping permalink")
-        return None, "sheet"
-    fresh: parsing.Post | None = _card_on_screen(d, post_hash)
+    # The fresh dump first: only a sheet it shows needs close_sheets(), whose checks for one wait out
+    # their timeouts when none is there.
+    xml: str | None = d.dump_hierarchy()
+    if parsing.sheet_shown(xml):
+        if not navigation.close_sheets(d):
+            log("WARN: a sheet is stuck open; skipping permalink")
+            return None, "sheet"
+        xml = None
+    fresh: parsing.Post | None = _card_on_screen(d, post_hash, xml)
     point: tuple[int, int] | None = common.bounds_center(fresh["share_bounds"]) if fresh else None
     if not point:
         log("WARN: card moved before the share tap; no permalink")
@@ -314,24 +322,42 @@ def _avatar_bounds(header_bounds: str) -> tuple[int, int, int, int] | None:
     return x1 + pad, y1 + pad, x1 + pad + (size - 2 * pad), y2 - pad
 
 
+_shot: list[Image.Image] | None = None  # inside one_screenshot(): the screen's one shot, once taken
+
+
+@contextmanager
+def one_screenshot() -> Generator[None]:
+    """Within, capture_avatar() crops every avatar from one screenshot, taken when the first is due:
+    for the avatars of one screen, with nothing tapped or scrolled in between."""
+    global _shot
+    _shot = []
+    try:
+        yield
+    finally:
+        _shot = None
+
+
+def _screenshot(d: uidevice.Device) -> Image.Image:
+    """d.screenshot(), or inside one_screenshot() the one it took."""
+    if _shot is None:
+        return d.screenshot()
+    if not _shot:
+        _shot.append(d.screenshot())
+    return _shot[0]
+
+
 @versioned
 def capture_avatar(d: uidevice.Device, header_bounds: str, username: str) -> str | None:
-    """Crop the account's avatar from its own feed header and save it once per account, in its own
-    subdirectory so the retention orphan sweep (which only globs MEDIA_DIR's top level) never
-    touches it. Returns the path relative to MEDIA_DIR, or None."""
+    """Crop the account's avatar from its own feed header and save it once per account, in avatars/.
+    Returns the path relative to MEDIA_DIR, or None. Its file in another format (an old .jpg after
+    switching MEDIA_FORMAT) no row names any more, so the retention orphan sweep removes it."""
     box: tuple[int, int, int, int] | None = _avatar_bounds(header_bounds)
     safe_user: str | None = common.safe_filename(username)
     if not box or not safe_user:
         return None
     avatar_dir: Path = config.MEDIA_DIR / "avatars"
     avatar_dir.mkdir(parents=True, exist_ok=True)
-    img: Image.Image = d.screenshot()
+    img: Image.Image = _screenshot(d)
     fn: str = f"{safe_user}{media_ext()}"
     save_media(img.crop(box), avatar_dir / fn)
-    # The orphan sweep never looks in avatars/, so drop this account's avatar in any other format
-    # here (e.g. its old .jpg after switching MEDIA_FORMAT) rather than leaving it behind forever.
-    ext: str
-    for ext in config.MEDIA_EXTS:
-        if ext != media_ext():
-            (avatar_dir / f"{safe_user}{ext}").unlink(missing_ok=True)
     return f"avatars/{fn}"

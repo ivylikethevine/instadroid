@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 from instadroid import alerts, config, db
 
-from tests.support import run_scraper, sql_column
+from tests.support import run_scraper, sql_column, sql_strs
 
 STORED: list[str] = ["a", "b", "c", "d"]
 
@@ -18,21 +18,17 @@ def con(con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> sqlite3.Con
     return con
 
 
-def _following(con: sqlite3.Connection, table: str = "following") -> set[object]:
-    return set(sql_column(con.execute(f"SELECT username FROM {table}")))
-
-
 def test_a_refresh_of_at_least_the_threshold_replaces_the_list(con: sqlite3.Connection) -> None:
     assert db.store_following(con, ["a", "e"]) is None  # 2 of 4 is 50%
-    assert _following(con) == {"a", "e"}
+    assert db.following_set(con) == {"a", "e"}
     assert db.held_following(con) is None
 
 
 def test_a_far_shorter_refresh_is_held_and_the_stored_list_kept(con: sqlite3.Connection) -> None:
     con.execute("UPDATE following SET updated_at = '2020-01-01'")
     assert db.store_following(con, ["a"]) == (1, 4)
-    assert _following(con) == set(STORED)
-    assert _following(con, "following_pending") == {"a"}
+    assert db.following_set(con) == set(STORED)
+    assert sql_strs(con.execute("SELECT username FROM following_pending")) == ["a"]
     assert db.held_following(con) == (1, 4)
     assert sql_column(con.execute("SELECT DISTINCT updated_at FROM following")) != ["2020-01-01"]
 
@@ -40,20 +36,20 @@ def test_a_far_shorter_refresh_is_held_and_the_stored_list_kept(con: sqlite3.Con
 def test_a_refresh_that_agrees_again_clears_the_held_one(con: sqlite3.Connection) -> None:
     assert db.store_following(con, ["a"]) is not None
     assert db.store_following(con, [*STORED, "e"]) is None
-    assert db.held_following(con) is None and _following(con) == {*STORED, "e"}
+    assert db.held_following(con) is None and db.following_set(con) == {*STORED, "e"}
 
 
 def test_zero_turns_the_check_off(con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "FOLLOWING_SHRINK_PERCENT", 0)
     assert db.store_following(con, ["a"]) is None
-    assert _following(con) == {"a"}
+    assert db.following_set(con) == {"a"}
 
 
 def test_accepting_stores_the_held_refresh(con: sqlite3.Connection) -> None:
     assert db.accept_following(con) == 0  # nothing held
     assert db.store_following(con, ["a"]) is not None
     assert db.accept_following(con) == 1
-    assert _following(con) == {"a"} and db.held_following(con) is None
+    assert db.following_set(con) == {"a"} and db.held_following(con) is None
 
 
 def test_a_held_refresh_is_an_alert_until_it_is_resolved(con: sqlite3.Connection) -> None:

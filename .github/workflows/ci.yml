@@ -55,7 +55,9 @@ jobs:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - if: github.event_name == 'push' || github.event_name == 'pull_request'
+      # Only a push reads the tree (find_tree_run.sh, and paths-filter's diff); a pull request's files
+      # come through the API.
+      - if: github.event_name == 'push'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -157,6 +159,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
       - run: ./.github/scripts/pip-install-locked.sh requirements-dev.txt typos shfmt-py
       # check.sh runs every check whatever the earlier ones did, and under CI a missing tool fails it.
       # docs: lychee (lychee.toml) on relative links and #fragments only, so a flaky external site can't
@@ -199,30 +203,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14"
-          cache: pip
-      # The locked dev tools and app requirements, then the project itself (app/ on the path, and the dev
-      # commands): basedpyright resolves imports against them. --no-build-isolation builds it with the
-      # locked setuptools instead of fetching an unhashed one.
-      - run: pip install --require-hashes -r app/requirements.txt -r requirements-dev.txt && pip install --no-build-isolation --no-deps -e .
+      - uses: ./.github/actions/dev-env
       - if: matrix.check == 'python'
         run: scripts/check.sh python
       - if: matrix.check == 'test'
         uses: ./.github/actions/measure-coverage
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ matrix.check == 'test' && !cancelled() && hashFiles('coverage-badge/coverage.json') != '' }}
-        with:
-          name: coverage-badge
-          path: coverage-badge
-          if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ matrix.check == 'test' && !cancelled() && hashFiles('coverage-html/index.html') != '' }}
-        with:
-          name: coverage-html
-          path: coverage-html
-          retention-days: 90
 
   # A change to a lock or to what they compile from; advisories.yml reports a new advisory against a tree
   # nobody touched. The schedule runs it regardless.

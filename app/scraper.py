@@ -92,7 +92,7 @@ def _print_profiles() -> None:
         p: BaseProfile = load_profile(name)
         covers: str = f"{p.major}-{int(following[1:]) - 1}" if following else f"{p.major} and newer"
         active: str = " (active)" if p.name == versioning.PROFILE.name else ""
-        confirmed: str = ", ".join(sorted(p.own_validated, key=version_key)) or "none yet"
+        confirmed: str = ", ".join(sorted(p.validated, key=version_key)) or "none yet"
         suspected: str = (
             ", ".join(str(low) if low == high else f"{low}-{high}" for low, high in p.suspected()) or "none"
         )
@@ -146,8 +146,7 @@ def main(argv: list[str]) -> None:
                 device.force_stop(d, config.IG_PKG)  # don't leave ~800MiB resident for whatever runs next
         case ["profiles", *_]:
             _print_profiles()
-        case ["install", *args] if len([a for a in args if a != "--force"]) <= 1:
-            version = [a for a in args if a != "--force"]
+        case ["install", *args] if len(version := [a for a in args if a != "--force"]) <= 1:
             snapshot: str | None
             if (snapshot := install.snapshot_problem()) and "--force" not in args:
                 sys.exit(

@@ -3,11 +3,11 @@
 import subprocess
 import zipfile
 from pathlib import Path
-from typing import Unpack
 
 import igprofiles
 import pytest
 from instadroid import (
+    common,
     config,
     device,
     install,
@@ -15,7 +15,8 @@ from instadroid import (
     versioning,
 )
 
-from tests.deviceflows import RunOptions, home_screen
+from tests.deviceflows import home_screen, restriction_dialog
+from tests.fakeadb import FakeAdb
 from tests.fakedevice import IG_PKG, FakeDevice, Node, hierarchy, node
 from tests.support import fake_run
 
@@ -67,7 +68,7 @@ def test_login_fills_the_form_and_dismisses_interstitials() -> None:
     navigation.ensure_logged_in(d)
     assert d.typed == [(0, "me"), (1, "hunter2")]
     assert d.screen == "home"
-    assert d.launches == ["com.instagram.mainactivity.LauncherActivity"]  # resolved, not monkey
+    assert d.launches == [(IG_PKG, "com.instagram.mainactivity.LauncherActivity")]  # resolved, not monkey
 
 
 def test_login_taps_through_the_logged_out_welcome_screen() -> None:
@@ -119,10 +120,7 @@ def test_login_failures_raise_with_a_debug_dump(
 @pytest.mark.parametrize("start", ["blocked", "login"])  # at launch, or right after logging in
 def test_a_restriction_raises_before_its_ok_is_tapped(start: str, fast_offline: Path) -> None:
     screens: dict[str, str] = {
-        "blocked": hierarchy(
-            node(cls="android.widget.TextView", text="Try Again Later", bounds=(0, 900, 1080, 980)),
-            node(cls="android.widget.Button", text="OK", bounds=(0, 1200, 1080, 1300), goto="home"),
-        ),
+        "blocked": hierarchy(restriction_dialog(ok_goto="home")),
         "login": login_screen(button_goto="blocked"),
         "home": home_screen(),
     }
@@ -147,10 +145,8 @@ def test_login_raises_when_instagram_is_not_installed_and_auto_install_is_off(
         navigation.ensure_logged_in(_missing_ig())
 
 
-def test_login_trusts_pm_path_over_an_app_list_that_misses_instagram(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """app_list() saying "missing" alone must not trigger a reinstall over a live login."""
+def test_login_trusts_pm_path_over_an_app_list_that_misses_instagram(monkeypatch: pytest.MonkeyPatch) -> None:
+    """app_list() saying "missing" must not trigger a reinstall over a live login: `pm path` decides."""
     installs: list[str] = []
 
     def fake_install(d: FakeDevice) -> None:
@@ -160,50 +156,56 @@ def test_login_trusts_pm_path_over_an_app_list_that_misses_instagram(
     d: FakeDevice = _missing_ig()
     d.shell_replies = {f"pm path {IG_PKG}": f"package:/data/app/{IG_PKG}-1/base.apk"}
     navigation.ensure_logged_in(d)
-    assert installs == [] and "not reinstalling" in capsys.readouterr().out
+    assert installs == []
 
 
 def _apk_run(
-    monkeypatch: pytest.MonkeyPatch, d: FakeDevice, *, fail_on: str | None = None
+    monkeypatch: pytest.MonkeyPatch, d: FakeDevice, adb: FakeAdb, *, fail_on: str | None = None
 ) -> list[list[str]]:
-    """Patch subprocess.run to fake apkeep + adb install without touching the network or a
-    real device. `fail_on` (argv[0], "apkeep" or "adb") makes that step raise CalledProcessError.
-    A successful "adb install"/"install-multiple" flips `d`'s installed set, same as a real adb
-    install would. Returns the list the commands are recorded in."""
+    """Patch subprocess.run to fake apkeep without touching the network, and have the fake adb's install
+    flip `d`'s installed set, as a real install would. `fail_on` ("apkeep" or "adb") makes that step raise
+    CalledProcessError. Returns the list the commands are recorded in: apkeep's, then adb's as `adb <args>`."""
     calls: list[list[str]] = []
 
-    def apk_run(cmd: list[str], **kwargs: Unpack[RunOptions]) -> subprocess.CompletedProcess[str]:
+    def apk_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         zf: zipfile.ZipFile
         calls.append(cmd)
-        if fail_on and cmd[0] == fail_on:
+        if fail_on == "apkeep":
             raise subprocess.CalledProcessError(1, cmd, output="", stderr="boom")
-        if cmd[0] == "apkeep":
-            out_dir: Path = Path(cmd[-1])
-            out_dir.mkdir(parents=True, exist_ok=True)
-            xapk: Path = out_dir / f"{config.IG_PKG}@1.0.0.xapk"
-            with zipfile.ZipFile(xapk, "w") as zf:
-                zf.writestr(f"{config.IG_PKG}.apk", b"base")
-                zf.writestr("config.arm64_v8a.apk", b"split")
-                zf.writestr("manifest.json", b"{}")
-        elif cmd[0] == "adb":
-            d.install()
+        out_dir: Path = Path(cmd[-1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        xapk: Path = out_dir / f"{config.IG_PKG}@1.0.0.xapk"
+        with zipfile.ZipFile(xapk, "w") as zf:
+            zf.writestr(f"{config.IG_PKG}.apk", b"base")
+            zf.writestr("config.arm64_v8a.apk", b"split")
+            zf.writestr("manifest.json", b"{}")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+    def installed(args: list[str]) -> None:
+        if args[0].startswith("install"):
+            calls.append(["adb", *args])
+            d.install()
+
     monkeypatch.setattr(subprocess, "run", apk_run)
+    adb.after = installed
+    if fail_on == "adb":
+        adb.replies["install"] = subprocess.CalledProcessError(1, ["adb"], output="", stderr="boom")
     return calls
 
 
-def test_ensure_logged_in_installs_instagram_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ensure_logged_in_installs_instagram_when_missing(
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch
+) -> None:
     d: FakeDevice = _missing_ig()
-    calls: list[list[str]] = _apk_run(monkeypatch, d)
+    calls: list[list[str]] = _apk_run(monkeypatch, d, fake_adb)
     navigation.ensure_logged_in(d)
     apkeep_call: list[str] = _first(calls, "apkeep")
     assert apkeep_call[:3] == ["apkeep", "-a", config.IG_PKG]
     assert apkeep_call[-3:-1] == ["-o", "acknowledge_dangers=true"]
     install_call: list[str] = _first(calls, "adb")
-    assert install_call[3] == "install-multiple"
-    assert install_call[4].endswith(f"{config.IG_PKG}.apk")
-    assert install_call[5].endswith("config.arm64_v8a.apk")
+    assert install_call[1] == "install-multiple"
+    assert install_call[2].endswith(f"{config.IG_PKG}.apk")
+    assert install_call[3].endswith("config.arm64_v8a.apk")
     # the notification prompt of a fresh install would take the foreground over the feed
     assert (
         f"pm set-permission-flags {config.IG_PKG} {install.NOTIFICATION_PERMISSION} user-set user-fixed"
@@ -211,93 +213,108 @@ def test_ensure_logged_in_installs_instagram_when_missing(monkeypatch: pytest.Mo
     )
 
 
-def test_installing_instagram_reactivates_the_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_adb_install_that_exits_non_zero_is_device_not_ready(fake_adb: FakeAdb) -> None:
+    _cached_apk(f"{config.IG_PKG}.apk")
+    fake_adb.replies["install"] = subprocess.CompletedProcess(
+        ["adb"], 1, "", "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]"
+    )
+    with pytest.raises(device.DeviceNotReady, match=r"exit 1: Failure \[INSTALL_FAILED"):
+        install.install_instagram(_missing_ig())
+
+
+def test_installing_instagram_reactivates_the_profile(
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch
+) -> None:
     d: FakeDevice = _missing_ig()
-    _apk_run(monkeypatch, d)
+    _apk_run(monkeypatch, d, fake_adb)
     monkeypatch.setattr(versioning, "PROFILE_WARNING", "stale warning from before the install")
     navigation.ensure_logged_in(d)
     assert versioning.PROFILE.name == "v424" and versioning.PROFILE_WARNING is None  # installed 445.0.0.45.83
 
 
-def test_auto_install_fetches_the_default_build(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_auto_install_fetches_the_default_build(fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "IG_APK_VERSION", "")
     monkeypatch.setattr(config, "IG_PROFILE", "")
     d: FakeDevice = _missing_ig()  # reports 445.0.0.45.83 once installed
-    calls: list[list[str]] = _apk_run(monkeypatch, d)
+    calls: list[list[str]] = _apk_run(monkeypatch, d, fake_adb)
     navigation.ensure_logged_in(d)
     assert _first(calls, "apkeep")[2] == f"{config.IG_PKG}@{igprofiles.DEFAULT_BUILD}"
     assert versioning.PROFILE.name == "v424" and versioning.PROFILE_WARNING is None
 
 
-def test_a_pinned_apk_version_gets_its_own_cache_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_pinned_apk_version_gets_its_own_cache_folder(
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # An unpinned bundle already cached at the top level must not be installed for a pinned version.
     _cached_apk(f"{config.IG_PKG}.apk", b"latest")
     monkeypatch.setattr(config, "IG_APK_VERSION", "445.0.0.45.83")
     d: FakeDevice = _missing_ig()
-    calls: list[list[str]] = _apk_run(monkeypatch, d)
+    calls: list[list[str]] = _apk_run(monkeypatch, d, fake_adb)
     navigation.ensure_logged_in(d)
     apkeep_call: list[str] = _first(calls, "apkeep")
     assert apkeep_call[2] == f"{config.IG_PKG}@445.0.0.45.83"
     assert apkeep_call[-1] == str(config.APK_CACHE_DIR / "445.0.0.45.83")
     install_call: list[str] = _first(calls, "adb")
-    assert all("/445.0.0.45.83/" in arg for arg in install_call[4:])
+    assert all("/445.0.0.45.83/" in arg for arg in install_call[2:])
 
 
-def test_install_version_replaces_a_newer_install_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_install_version_replaces_a_newer_install_in_place(
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch
+) -> None:
     d: FakeDevice = FakeDevice({"home": home_screen()}, "launcher", ig_version="446.0.0.49.77")
 
     def downgrade(pkg: str = config.IG_PKG) -> None:
         d.ig_version = "445.0.0.45.83"  # what the downgrade installs
 
     d.install = downgrade
-    calls: list[list[str]] = _apk_run(monkeypatch, d)
+    calls: list[list[str]] = _apk_run(monkeypatch, d, fake_adb)
     assert install.install_instagram_version(d, "445.0.0.45.83") == "445.0.0.45.83"
     assert _first(calls, "apkeep")[2] == f"{config.IG_PKG}@445.0.0.45.83"
     install_call: list[str] = _first(calls, "adb")
-    assert install_call[3:6] == ["install-multiple", "-r", "-d"]
+    assert install_call[1:4] == ["install-multiple", "-r", "-d"]
 
 
 def test_install_version_defaults_to_the_pinned_version_and_skips_when_already_installed(
-    monkeypatch: pytest.MonkeyPatch,
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(config, "IG_APK_VERSION", "445.0.0.45.83")
     d: FakeDevice = FakeDevice({"home": home_screen()}, "launcher")  # already reports 445.0.0.45.83
-    calls: list[list[str]] = _apk_run(monkeypatch, d)
+    calls: list[list[str]] = _apk_run(monkeypatch, d, fake_adb)
     assert install.install_instagram_version(d) == "445.0.0.45.83"
     assert calls == []
 
 
 def test_install_version_raises_when_the_device_reports_another_version(
-    monkeypatch: pytest.MonkeyPatch,
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     d: FakeDevice = FakeDevice({"home": home_screen()}, "launcher", ig_version="446.0.0.49.77")
-    _apk_run(monkeypatch, d)  # the fake install leaves the version untouched
+    _apk_run(monkeypatch, d, fake_adb)  # the fake install leaves the version untouched
     with pytest.raises(device.DeviceNotReady, match="device reports 446.0.0.49.77"):
         install.install_instagram_version(d, "445.0.0.45.83")
 
 
-def test_ensure_logged_in_reuses_a_cached_apk(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ensure_logged_in_reuses_a_cached_apk(fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch) -> None:
     _cached_apk(f"{config.IG_PKG}.apk")
     d: FakeDevice = _missing_ig()
-    calls: list[list[str]] = _apk_run(monkeypatch, d)
+    calls: list[list[str]] = _apk_run(monkeypatch, d, fake_adb)
     navigation.ensure_logged_in(d)
     assert not any(c[0] == "apkeep" for c in calls)
     install_call: list[str] = _first(calls, "adb")
-    assert install_call[3] == "install"  # single apk: no -multiple
+    assert install_call[1] == "install"  # single apk: no -multiple
 
 
 @pytest.mark.parametrize("fail_on", ["apkeep", "adb"])
 def test_ensure_logged_in_raises_transiently_when_a_step_of_the_install_fails(
-    monkeypatch: pytest.MonkeyPatch, fail_on: str
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch, fail_on: str
 ) -> None:
     d: FakeDevice = _missing_ig()
-    _apk_run(monkeypatch, d, fail_on=fail_on)
+    _apk_run(monkeypatch, d, fake_adb, fail_on=fail_on)
     with pytest.raises(device.DeviceNotReady):
         navigation.ensure_logged_in(d)
 
 
 def test_app_that_never_foregrounds_is_a_transient_device_failure() -> None:
-    d: FakeDevice = FakeDevice({}, "launcher", launch_blocked=True)
+    d: FakeDevice = FakeDevice({}, "launcher", launch_blocked=99)
     exc: pytest.ExceptionInfo[device.DeviceNotReady]
     with pytest.raises(device.DeviceNotReady) as exc:
         navigation.ensure_logged_in(d)
@@ -381,6 +398,7 @@ def test_fetch_raises_transiently_when_the_cache_holds_only_splits() -> None:
 
 def _outdated(
     monkeypatch: pytest.MonkeyPatch,
+    fake_adb: FakeAdb,
     *,
     after: str = "home",
     version: str = "446.0.0.49.77",
@@ -396,20 +414,20 @@ def _outdated(
         d.screen = after
 
     d.install = replace
-    calls: list[list[str]] = _apk_run(monkeypatch, d)
+    calls: list[list[str]] = _apk_run(monkeypatch, d, fake_adb)
     monkeypatch.setattr(config, "IG_APK_VERSION", "")
     return d, calls
 
 
 def test_an_update_screen_installs_a_newer_validated_build_in_place(
-    monkeypatch: pytest.MonkeyPatch, fast_offline: Path, capsys: pytest.CaptureFixture[str]
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch, fast_offline: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     calls: list[list[str]]
     d: FakeDevice
-    d, calls = _outdated(monkeypatch)
+    d, calls = _outdated(monkeypatch, fake_adb)
     navigation.ensure_logged_in(d)
     assert _first(calls, "apkeep")[2] == f"{config.IG_PKG}@{igprofiles.DEFAULT_BUILD}"
-    assert _first(calls, "adb")[4:6] == ["-r", "-d"]
+    assert _first(calls, "adb")[2:4] == ["-r", "-d"]
     assert d.screen == "home"
     assert (fast_offline / "debug" / "update_hierarchy.xml").exists()
     assert (fast_offline / "debug" / "updated_hierarchy.xml").exists()
@@ -417,24 +435,24 @@ def test_an_update_screen_installs_a_newer_validated_build_in_place(
 
 
 def test_an_update_without_a_recent_snapshot_goes_ahead_with_a_warning(
-    monkeypatch: pytest.MonkeyPatch, fast_offline: Path
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch, fast_offline: Path
 ) -> None:
     monkeypatch.setattr(config, "SNAPSHOT_MAX_DAYS", 7)
     monkeypatch.setattr(config, "SNAPSHOT_DIR", fast_offline / "snapshots")
-    d: FakeDevice = _outdated(monkeypatch)[0]
+    d: FakeDevice = _outdated(monkeypatch, fake_adb)[0]
     navigation.ensure_logged_in(d)
     assert d.screen == "home"
-    warnings: list[str] = install.take_warnings()
+    warnings: list[str] = common.take_warnings()
     assert len(warnings) == 1 and "updating Instagram with no /data snapshot" in warnings[0]
-    assert install.take_warnings() == []
+    assert common.take_warnings() == []
 
 
 def test_latest_as_the_pinned_version_updates_to_the_newest_on_apkpure(
-    monkeypatch: pytest.MonkeyPatch,
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[list[str]]
     d: FakeDevice
-    d, calls = _outdated(monkeypatch, version="450.0.0.50.77")
+    d, calls = _outdated(monkeypatch, fake_adb, version="450.0.0.50.77")
     monkeypatch.setattr(config, "IG_APK_VERSION", "latest")
     navigation.ensure_logged_in(d)
     assert _first(calls, "apkeep")[2] == config.IG_PKG
@@ -449,11 +467,16 @@ def test_latest_as_the_pinned_version_updates_to_the_newest_on_apkpure(
     ],
 )
 def test_an_update_that_cannot_be_made_waits_for_a_person(
-    setting: str, value: bool | str, version: str, match: str, monkeypatch: pytest.MonkeyPatch
+    setting: str,
+    value: bool | str,
+    version: str,
+    match: str,
+    fake_adb: FakeAdb,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[list[str]]
     d: FakeDevice
-    d, calls = _outdated(monkeypatch, version=version)
+    d, calls = _outdated(monkeypatch, fake_adb, version=version)
     monkeypatch.setattr(config, setting, value)
     with pytest.raises(
         RuntimeError, match=f"wants a human: 'Update Instagram' screen on {version}, and {match}"
@@ -462,25 +485,29 @@ def test_an_update_that_cannot_be_made_waits_for_a_person(
     assert calls == []
 
 
-def test_a_new_build_that_asks_for_an_update_too_waits_for_a_person(monkeypatch: pytest.MonkeyPatch) -> None:
-    d: FakeDevice = _outdated(monkeypatch, after="update")[0]
+def test_a_new_build_that_asks_for_an_update_too_waits_for_a_person(
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d: FakeDevice = _outdated(monkeypatch, fake_adb, after="update")[0]
     with pytest.raises(RuntimeError, match="wants a human: 'Update Instagram' screen still showing on 450"):
         navigation.ensure_logged_in(d)
 
 
 def test_an_update_that_leaves_instagram_in_the_background_is_a_device_failure(
-    monkeypatch: pytest.MonkeyPatch,
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    d: FakeDevice = _outdated(monkeypatch, after="launcher")[0]
-    d.launch_blocked = True
+    d: FakeDevice = _outdated(monkeypatch, fake_adb, after="launcher")[0]
+    d.launch_blocked = 99
     with pytest.raises(device.DeviceNotReady, match="did not come to the foreground after the update"):
         navigation.ensure_logged_in(d)
 
 
-def test_the_update_wording_in_a_feed_is_not_the_update_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_update_wording_in_a_feed_is_not_the_update_screen(
+    fake_adb: FakeAdb, monkeypatch: pytest.MonkeyPatch
+) -> None:
     caption: Node = node(cls="android.widget.TextView", text="Update Instagram", bounds=(0, 1000, 1080, 1100))
     d: FakeDevice = FakeDevice({"home": home_screen(extra=[caption])}, "home")
-    calls: list[list[str]] = _apk_run(monkeypatch, d)
+    calls: list[list[str]] = _apk_run(monkeypatch, d, fake_adb)
     navigation.ensure_logged_in(d)
     assert calls == []
 

@@ -5,17 +5,16 @@ import sqlite3
 import urllib.request
 from collections.abc import Buffer, Iterable
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from functools import partial
 from typing import TYPE_CHECKING
 
 import igprofiles
 import pytest
 from fastapi.testclient import TestClient
-from httpx2 import Response
 from instadroid import alerts, config, db
 from shared.sqlrows import SqlValue
 
-from tests.feedclient import feed_sql, make_app
+from tests.feedclient import etag_changes
 from tests.support import insert_post, record_run_ago, record_urlopen, sql_column
 
 if TYPE_CHECKING:
@@ -106,7 +105,7 @@ def test_an_alert_is_announced_once_and_again_when_resolved(
     _run(con, 1)
     alerts.update(con, NOW)
     assert sent[-1].get_header("Title") == "instadroid: resolved: Instagram wants a human"
-    assert not con.execute("SELECT kind FROM alerts").fetchall()
+    assert kinds(con) == []
 
 
 def test_a_failed_delivery_is_reported_without_the_token(
@@ -207,25 +206,19 @@ def test_url_credentials_are_sent_as_basic_auth(
 
 
 def test_open_alerts_lead_the_feed_and_show_on_status(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    con: sqlite3.Connection, scraper_app: TestClient
 ) -> None:
-    client: TestClient = make_app(tmp_path, monkeypatch)
-    before: str = client.get("/instagram.xml").headers["etag"]
-    feed_sql(
-        tmp_path,
-        "CREATE TABLE alerts (kind TEXT PRIMARY KEY, message TEXT, raised_at TEXT)",
-        "INSERT INTO alerts VALUES ('login', 'finish it in scrcpy: <challenge>', '2026-09-14T12:00:00+00:00')",
-    )
-    r: Response = client.get("/instagram.xml")
-    assert r.headers["etag"] != before
-    body: str = r.text
+    insert_post(con, "p1", username="someone", now=NOW, days_old=0)
+    _run(con, 1, "RuntimeError(\"Instagram wants a human: '<challenge>' screen\")")
+    body: str = etag_changes(scraper_app, "/instagram.xml", partial(alerts.update, con, NOW)).text
     assert body.index("instadroid needs attention") < body.index("someone:")  # first entry
-    assert "<id>http://feed.test/alert/login/2026-09-14T12:00:00+00:00</id>" in body
+    assert f"<id>http://feed.test/alert/login/{NOW.isoformat()}</id>" in body
     assert "&lt;challenge&gt;" in body
-    assert "instadroid needs attention" not in client.get("/instagram.xml", params={"user": "someone"}).text
     assert (
-        "Alert since 2026-09-14T12:00: finish it in scrcpy: &lt;challenge&gt;" in client.get("/status").text
+        "instadroid needs attention" not in scraper_app.get("/instagram.xml", params={"user": "someone"}).text
     )
+    status: str = scraper_app.get("/status").text
+    assert "Alert since 2026-09-14T12:00: finish it in scrcpy:" in status and "&lt;challenge&gt;" in status
 
 
 def test_an_open_alert_whose_message_changes_is_updated_quietly(

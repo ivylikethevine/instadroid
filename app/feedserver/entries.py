@@ -23,9 +23,9 @@ class Entry:
     updated: datetime
     published: datetime | None = None
     author: str | None = None
-    author_url: str | None = None
     avatar: str | None = None  # a media file
     image: str | None = None  # a media file, the entry's thumbnail
+    image_size: tuple[int, int] | None = None  # the image's (width, height), when it could be read
 
 
 def alert_entries(alerts: list[sqlite3.Row]) -> list[Entry]:
@@ -74,9 +74,12 @@ def post_entries(con: sqlite3.Connection, posts: list[sqlite3.Row]) -> list[Entr
         avatar: str | None = avatars.get(username)
         if avatar:
             html += f'<p><img src="{render.media_url(avatar)}" alt="" width="48" height="48" /></p>'
+        cover_size: tuple[int, int] | None = render.image_size(media_file) if media_file else None
+        if media_file:
+            html += f"<p>{render.img(media_file, cover_size)}</p>"
         slide: str
-        for slide in ([media_file] if media_file else []) + extra_slides.get(string(r, "id"), []):
-            html += f"<p>{render.img(slide)}</p>"
+        for slide in extra_slides.get(string(r, "id"), []):
+            html += f"<p>{render.img(slide, render.image_size(slide))}</p>"
         html += f"<p>{caption_html(caption)}</p>"
         # Both dates are also on the entry itself (published/updated) for readers that sort by
         # those, but spelling them out here means sorting-by-eye works in any reader.
@@ -102,9 +105,9 @@ def post_entries(con: sqlite3.Connection, posts: list[sqlite3.Row]) -> list[Entr
                 updated=scraped_abs or datetime.now(UTC),
                 published=posted_abs,
                 author=username,
-                author_url=profile_url(username),
                 avatar=avatar,
                 image=media_file,
+                image_size=cover_size,
             )
         )
     return out
@@ -118,7 +121,8 @@ def story_entries(stories: list[sqlite3.Row]) -> list[Entry]:
     for r in stories:
         username, media_file = string(r, "username"), text(r, "media_file")
         scraped: datetime = parse_iso(text(r, "scraped_at")) or datetime.now(UTC)
-        html: str = f"<p>{render.img(media_file)}</p>" if media_file else ""
+        size: tuple[int, int] | None = render.image_size(media_file) if media_file else None
+        html: str = f"<p>{render.img(media_file, size)}</p>" if media_file else ""
         words: str | None = opt_str(r, "text")  # STORY_OCR's reading, on a database that has it
         if words:
             html += "<p>" + "<br>".join(escape(line) for line in words.splitlines()) + "</p>"
@@ -132,8 +136,8 @@ def story_entries(stories: list[sqlite3.Row]) -> list[Entry]:
                 updated=scraped,
                 published=scraped,
                 author=username,
-                author_url=profile_url(username),
                 image=media_file,
+                image_size=size,
             )
         )
     return out

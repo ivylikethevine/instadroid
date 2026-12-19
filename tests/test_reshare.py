@@ -2,19 +2,17 @@
 telling a bare reshare from one with something added, and deleting the bare ones at the end of a run.
 """
 
-import os
 import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
 
 import pytest
-from instadroid import capture, config, db, reshare, scrape, stories, uidevice
+from instadroid import capture, config, reshare, retention, scrape, stories, uidevice
 from PIL import Image, ImageDraw, ImageOps
 from shared import sqlrows
 
 from tests.deviceflows import feed_device, run_caps
-from tests.support import insert_post, insert_story
+from tests.support import insert_post, insert_slide, insert_story, sql_strs
 
 WIDTH: int = 540
 HEIGHT: int = 828
@@ -123,7 +121,9 @@ def _store_story(con: sqlite3.Connection, story_id: str, frame: Image.Image | No
         media_file = f"stories/{story_id}.webp"
         (config.MEDIA_DIR / "stories").mkdir(exist_ok=True)
         capture.save_media(frame, config.MEDIA_DIR / media_file)
-    insert_story(con, story_id, datetime.now(UTC).isoformat(), username="alice", media_file=media_file)
+    insert_story(
+        con, story_id, datetime.now(UTC).isoformat(), username="alice", media_file=media_file, media=None
+    )
 
 
 def _store_post(con: sqlite3.Connection, post_id: str, img: Image.Image | None) -> None:
@@ -136,8 +136,8 @@ def test_only_a_bare_reshare_of_a_stored_post_is_deleted(
     con: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _store_post(con, "cover", _OTHER)
-    con.execute("INSERT INTO media (post_id, idx, file) VALUES ('cover', 1, 'slide.webp')")
     capture.save_media(_POST, config.MEDIA_DIR / "slide.webp")  # the reshared image is a later slide
+    insert_slide(con, "cover", 1, "slide.webp", media=None)
     _store_post(con, "pruned", None)  # its file is gone from disk
     (config.MEDIA_DIR / "junk.webp").write_bytes(b"not an image")
     _store_post(con, "junk", None)
@@ -150,8 +150,13 @@ def test_only_a_bare_reshare_of_a_stored_post_is_deleted(
 
     assert reshare.drop_reshared_stories(con, "") == 1
 
-    left: list[sqlite3.Row] = sqlrows.fetch_all(con.execute("SELECT id FROM stories ORDER BY id"))
-    assert [sqlrows.must_str(r, 0) for r in left] == ["captioned", "fileless", "lost", "own"]
+    assert sql_strs(con.execute("SELECT id FROM stories ORDER BY id")) == [
+        "captioned",
+        "fileless",
+        "lost",
+        "own",
+    ]
+    retention.prune_old_posts(con)  # the run's orphan sweep takes the dropped story's file
     assert not (config.MEDIA_DIR / "stories" / "bare.webp").exists()
     assert (config.MEDIA_DIR / "stories" / "captioned.webp").exists()
     assert "only reshares stored post cover" in capsys.readouterr().out
@@ -166,56 +171,57 @@ def _count_decodes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         return real(post_id, img)
 
     monkeypatch.setattr(reshare, "post_image", counting)
-    monkeypatch.setattr(reshare, "_thumbnails", {})
     return decoded
 
 
-def test_a_later_pass_decodes_only_a_changed_file(
+def _thumbnail_files(con: sqlite3.Connection) -> list[str]:
+    return sql_strs(con.execute("SELECT file FROM post_thumbnails"))
+
+
+def test_each_file_is_decoded_once_and_its_thumbnails_kept(
     con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     decoded: list[str] = _count_decodes(monkeypatch)
     _store_post(con, "p", _POST)
     _store_post(con, "flat", Image.new("RGB", (1080, 1350), "black"))
-    con.execute("INSERT INTO media (post_id, idx, file) VALUES ('other', 1, 'p.webp')")
+    insert_slide(con, "other", 1, "p.webp", media=None)
     _store_story(con, "bare", _story())
     assert reshare.drop_reshared_stories(con, "") == 1
-    assert sorted(decoded) == ["flat", "other", "p"]  # nothing cached yet
+    assert sorted(decoded) == ["flat", "p"]  # p.webp once, though two rows name it
+    assert sorted(_thumbnail_files(con)) == ["flat.webp", "p.webp"]
 
     decoded.clear()
+    (config.MEDIA_DIR / "p.webp").unlink()  # the stored thumbnails still serve
     posts: list[reshare.PostImage] = reshare._post_images(con)
-    assert decoded == []  # a featureless verdict is remembered too
+    assert decoded == []  # a featureless verdict is kept too
     assert sorted(post.post_id for post in posts) == ["other", "p"]  # each row keeps its own post
 
-    path: Path = config.MEDIA_DIR / "p.webp"
-    os.utime(path, (1_800_000_000, 1_800_000_000))
-    assert len(reshare._post_images(con)) == 2
-    assert sorted(decoded) == ["other", "p"]  # both rows of the changed file, not the flat one
 
-
-def test_a_file_gone_from_disk_leaves_the_cache(
-    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _ = _count_decodes(monkeypatch)
-    _store_post(con, "p", _POST)
-    assert [post.post_id for post in reshare._post_images(con)] == ["p"]
-    assert "p.webp" in reshare._thumbnails
-    (config.MEDIA_DIR / "p.webp").unlink()
-    assert reshare._post_images(con) == []
-    assert reshare._thumbnails == {}
-
-
-def test_the_cache_stops_growing_at_its_cap_and_the_rest_still_gets_searched(
+def test_thumbnails_of_other_sizes_are_read_again(
     con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     decoded: list[str] = _count_decodes(monkeypatch)
-    monkeypatch.setattr(reshare, "THUMBNAIL_CACHE_MAX", 1)
-    _store_post(con, "a", _POST)
-    _store_post(con, "b", _OTHER)
-    assert sorted(post.post_id for post in reshare._post_images(con)) == ["a", "b"]
-    assert len(reshare._thumbnails) == 1
+    _store_post(con, "p", _POST)
+    assert len(reshare._post_images(con)) == 1
+    monkeypatch.setattr(reshare, "FINE_WIDTH", reshare.FINE_WIDTH + 8)
     decoded.clear()
-    assert len(reshare._post_images(con)) == 2
-    assert len(decoded) == 1
+    assert len(reshare._post_images(con)) == 1
+    assert decoded == ["p"]
+
+
+def test_a_file_no_row_names_leaves_the_thumbnails(con: sqlite3.Connection) -> None:
+    _store_post(con, "p", _POST)
+    assert [post.post_id for post in reshare._post_images(con)] == ["p"]
+    con.execute("DELETE FROM posts WHERE id = 'p'")
+    assert reshare._post_images(con) == []
+    assert _thumbnail_files(con) == []
+
+
+def test_a_file_gone_before_it_was_read_is_left_out(con: sqlite3.Connection) -> None:
+    _store_post(con, "p", _POST)
+    (config.MEDIA_DIR / "p.webp").unlink()
+    assert reshare._post_images(con) == []
+    assert _thumbnail_files(con) == []
 
 
 def test_stories_from_before_the_run_are_left_alone(con: sqlite3.Connection) -> None:
@@ -227,7 +233,7 @@ def test_stories_from_before_the_run_are_left_alone(con: sqlite3.Connection) -> 
 
 @pytest.mark.usefixtures("fast_offline")
 def test_a_run_checks_its_stories_after_its_posts_and_counts_what_is_left(
-    monkeypatch: pytest.MonkeyPatch,
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run_caps(monkeypatch, slides=1, scrolls=1)
     started: str = datetime.now(UTC).isoformat()
@@ -238,13 +244,11 @@ def test_a_run_checks_its_stories_after_its_posts_and_counts_what_is_left(
 
     def one_reshared(con: sqlite3.Connection, since: str) -> int:
         assert since >= started
-        posts_stored.append(
-            sqlrows.must_int(sqlrows.fetch_all(con.execute("SELECT COUNT(*) FROM posts"))[0], 0)
-        )
+        posts_stored.append(sqlrows.scalar_int(con.execute("SELECT COUNT(*) FROM posts")) or 0)
         return 1
 
     monkeypatch.setattr(stories, "scrape_stories", two_stories)
     monkeypatch.setattr(reshare, "drop_reshared_stories", one_reshared)
-    stats: scrape.RunStats = scrape.scrape_once(feed_device(), db.db_init())
+    stats: scrape.RunStats = scrape.scrape_once(feed_device(), con)
     assert posts_stored == [stats["new"]] and stats["new"] == 2
     assert stats["metrics"].get("new_stories") == 1

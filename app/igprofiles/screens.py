@@ -13,12 +13,14 @@ Used by devtools/new_profile.py (`check`) and tests/test_replay.py; never touche
 """
 
 import re
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from lxml import etree
 
-from .base import Selectors, SelectorValue
+from .base import Selectors, SelectorValue, match_kind
+
+# What every Instagram resource-id starts with in a dump; a selector id is the part after it.
+INSTAGRAM_ID_PREFIX: str = "com.instagram.android:id/"
 
 
 @dataclass(frozen=True)
@@ -127,46 +129,61 @@ def id_matches(resource_id: str, value: str) -> bool:
     return resource_id == value or resource_id.endswith(f"/{value}")
 
 
-def _strings(nodes: list[etree._Element]) -> list[str]:
-    return [v for n in nodes for v in (n.get("text"), n.get("content-desc")) if v]
+@dataclass(frozen=True)
+class _Nodes:
+    """What key_matches() compares a selector with, read off a dump's nodes once."""
+
+    strings: list[str]  # every text and content-desc
+    ids: list[str]  # every resource-id
+    classes: set[str]
+
+    @classmethod
+    def of(cls, nodes: list[etree._Element]) -> _Nodes:
+        return cls(
+            strings=[v for n in nodes for v in (n.get("text"), n.get("content-desc")) if v],
+            ids=[n.get("resource-id") or "" for n in nodes],
+            classes={n.get("class") or "" for n in nodes},
+        )
 
 
 def key_matches(key: str, value: SelectorValue, nodes: list[etree._Element]) -> bool | None:
     """Whether selector `key` finds anything among `nodes`, using the same kind of comparison the
-    scraper does: id_matches() for *_id(s), class name for caption_class, exact text or
-    content-desc for strings and lists of strings, a regex match on text/content-desc for patterns.
-    None for a value that isn't matched against the screen at all (a dict)."""
+    scraper does (base.match_kind()): id_matches() for an id, the class name, the start of a text or
+    content-desc for a prefix, the whole of one otherwise, and a regex search of them for a pattern
+    (every pattern but `permalink` is anchored). None for a value that isn't matched against the screen
+    at all (a dict)."""
+    return _matches(key, value, _Nodes.of(nodes))
+
+
+def _matches(key: str, value: SelectorValue, nodes: _Nodes) -> bool | None:
     if isinstance(value, dict):
         return None
     if isinstance(value, re.Pattern):
-        test: Callable[[str], re.Match[str] | None] = (
-            value.search if key == "caption_more_suffix" else value.match
-        )
-        return any(test(s) for s in _strings(nodes))
+        return any(value.search(s) for s in nodes.strings)
     values: list[str] = [value] if isinstance(value, str) else [str(v) for v in value]
-    if key.endswith(("_id", "_ids")):
-        ids: list[str] = [n.get("resource-id") or "" for n in nodes]
-        return any(id_matches(rid, v) for rid in ids for v in values)
-    if key == "caption_class":
-        return any(n.get("class") in values for n in nodes)
-    strings: list[str] = _strings(nodes)
-    if key.endswith("_prefix"):
-        return any(s.startswith(v) for s in strings for v in values)
-    return any(s in values for s in strings)
+    match match_kind(key):
+        case "id":
+            return any(id_matches(rid, v) for rid in nodes.ids for v in values)
+        case "class":
+            return not nodes.classes.isdisjoint(values)
+        case "prefix":
+            return any(s.startswith(v) for s in nodes.strings for v in values)
+        case "text":
+            return any(s in values for s in nodes.strings)
 
 
 def instagram_nodes(nodes: list[etree._Element]) -> int:
     """Nodes carrying an Instagram resource-id."""
-    return sum(1 for n in nodes if (n.get("resource-id") or "").startswith("com.instagram.android:id/"))
+    return sum(1 for n in nodes if (n.get("resource-id") or "").startswith(INSTAGRAM_ID_PREFIX))
 
 
 @dataclass
 class ScreenCheck:
     screen: str | None
-    matched: list[str] = field(default_factory=list)
-    missing_required: list[str] = field(default_factory=list)
-    missing_optional: list[str] = field(default_factory=list)
-    instagram_nodes: int = 0
+    matched: list[str]
+    missing_required: list[str]
+    missing_optional: list[str]
+    instagram_nodes: int
 
     @property
     def looks_empty(self) -> bool:
@@ -186,7 +203,8 @@ def check_screen(xml: str, screen: str | None, selectors: Selectors) -> ScreenCh
     """Match every selector key against one dump, and sort the expected ones for `screen` (None: no
     expectations, e.g. a manual dump) into matched and missing."""
     nodes: list[etree._Element] = list(etree.fromstring(xml.encode()).iter("node"))
-    matched: list[str] = sorted(k for k, v in selectors.items() if key_matches(k, v, nodes))
+    found: _Nodes = _Nodes.of(nodes)
+    matched: list[str] = sorted(k for k, v in selectors.items() if _matches(k, v, found))
     spec: Screen | None = SCREENS.get(screen or "")
     return ScreenCheck(
         screen=screen,

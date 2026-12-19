@@ -6,7 +6,9 @@ import hashlib
 import re
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import TracebackType
 from typing import Protocol, Self
 from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
@@ -41,6 +43,53 @@ def log(*a: object) -> None:
     print(datetime.now().strftime("%H:%M:%S"), *a, flush=True)
 
 
+# The warnings for the current run's record (runs.warning): kept by warn() from wherever they arise (an
+# update while opening the feed, a stop reason, a failed backup), taken at the end by take_warnings().
+_warnings: list[str] = []
+
+
+def warn(warning: str, logged: str | None = None) -> None:
+    """Log a warning (as `logged` when the log says it differently, not at all when that is "") and keep
+    it, once, for the current run's record."""
+    if logged != "":
+        log(logged if logged is not None else f"WARN: {warning}")
+    if warning not in _warnings:
+        _warnings.append(warning)
+
+
+def take_warnings() -> list[str]:
+    """The warnings kept since the last call, which clears them."""
+    taken: list[str] = _warnings.copy()
+    _warnings.clear()
+    return taken
+
+
+# A file name's UTC time: fixed width, so such names sort by time.
+STAMP_FORMAT: str = "%Y%m%dT%H%M%SZ"
+
+
+def utc_stamp(now: datetime | None = None) -> str:
+    return (now or datetime.now(UTC)).strftime(STAMP_FORMAT)
+
+
+def files_in(directory: Path, pattern: str) -> list[Path]:
+    """The files in `directory` matching `pattern`, sorted by name; none when it doesn't exist."""
+    return sorted(directory.glob(pattern)) if directory.is_dir() else []
+
+
+def write_then_rename(dest: Path, fill: Callable[[Path], object]) -> None:
+    """Have `fill` write `dest` under a `.part` name beside it, then rename it into place, so an
+    interruption never leaves half a file under the real name."""
+    partial: Path = dest.with_name(dest.name + ".part")
+    fill(partial)
+    partial.replace(dest)
+
+
+def data_lines(path: Path) -> list[str]:
+    """The lines of a data file shipped with the code, less blank ones and `#` comments."""
+    return [line for line in path.read_text().splitlines() if line.strip() and not line.startswith("#")]
+
+
 def older_than(value: SqlValue, days: float) -> bool:
     """True if the stored timestamp is missing, malformed, or more than `days` old."""
     parsed: datetime | None = parse_iso(value)
@@ -67,12 +116,7 @@ def bounds_center(bounds: str | None) -> tuple[int, int] | None:
     b: tuple[int, int, int, int] | None
     if not (b := parse_bounds(bounds)):
         return None
-    x1: int
-    y1: int
-    x2: int
-    y2: int
-    x1, y1, x2, y2 = b
-    return (x1 + x2) // 2, (y1 + y2) // 2
+    return (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
 
 
 def bounds_bottom_right(bounds: str | None, inset: int = 10) -> tuple[int, int] | None:
@@ -81,12 +125,7 @@ def bounds_bottom_right(bounds: str | None, inset: int = 10) -> tuple[int, int] 
     b: tuple[int, int, int, int] | None
     if not (b := parse_bounds(bounds)):
         return None
-    x1: int
-    y1: int
-    x2: int
-    y2: int
-    x1, y1, x2, y2 = b
-    return max(x1, x2 - inset), max(y1, y2 - inset)
+    return max(b[0], b[2] - inset), max(b[1], b[3] - inset)
 
 
 def digest(data: str | bytes) -> str:

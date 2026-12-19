@@ -1,9 +1,12 @@
 """shared.sqlrows: typed reads of SQLite rows, and the TypeError each typed read raises on a mismatch."""
 
 import sqlite3
+from collections.abc import Callable
+from contextlib import closing
 
 import pytest
 from shared import sqlrows
+from shared.sqlrows import SqlValue
 
 from tests.support import fetch_row
 
@@ -19,15 +22,13 @@ sqlite3.register_converter("SQLROWS_TEST_PAIR", _to_pair)
 @pytest.fixture
 def row() -> sqlite3.Row:
     """One row with a text, an integer, a real, a NULL and a converter-made non-SQL value."""
-    con: sqlite3.Connection = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_COLNAMES)
-    try:
+    con: sqlite3.Connection
+    with closing(sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_COLNAMES)) as con:
         return fetch_row(
             con.execute(
                 "SELECT 'hi' AS name, 7 AS n, 1.5 AS ratio, NULL AS gone, 'xy' AS \"pair [SQLROWS_TEST_PAIR]\""
             )
         )
-    finally:
-        con.close()
 
 
 def test_cell_reads_sql_values_by_name_or_position(row: sqlite3.Row) -> None:
@@ -51,12 +52,17 @@ def test_typed_reads_reject_the_wrong_column_type(row: sqlite3.Row) -> None:
         sqlrows.cell_float(row, "name")
 
 
-def test_must_reads_reject_null(row: sqlite3.Row) -> None:
-    assert sqlrows.must_str(row, "name") == "hi" and sqlrows.must_int(row, "n") == 7
+@pytest.mark.parametrize(
+    ("must", "column", "value"),
+    [(sqlrows.must_str, "name", "hi"), (sqlrows.must_int, "n", 7)],
+    ids=["str", "int"],
+)
+def test_must_reads_reject_null(
+    row: sqlite3.Row, must: Callable[[sqlite3.Row, str], SqlValue], column: str, value: SqlValue
+) -> None:
+    assert must(row, column) == value
     with pytest.raises(TypeError, match="column 'gone' is NULL"):
-        sqlrows.must_str(row, "gone")
-    with pytest.raises(TypeError, match="column 'gone' is NULL"):
-        sqlrows.must_int(row, "gone")
+        must(row, "gone")
 
 
 def test_optional_reads_tolerate_a_column_the_row_predates(row: sqlite3.Row) -> None:
@@ -66,13 +72,11 @@ def test_optional_reads_tolerate_a_column_the_row_predates(row: sqlite3.Row) -> 
 
 
 def test_scalars_and_values() -> None:
-    con: sqlite3.Connection = sqlite3.connect(":memory:")
-    try:
+    con: sqlite3.Connection
+    with closing(sqlite3.connect(":memory:")) as con:
         assert sqlrows.scalar(con.execute("SELECT 'x'")) == "x"
         assert sqlrows.scalar_int(con.execute("SELECT COUNT(*) FROM sqlite_master")) == 0
         assert sqlrows.scalar(con.execute("SELECT 1 WHERE 0")) is None
         assert sqlrows.scalar_int(con.execute("SELECT 1 WHERE 0")) is None
         assert sqlrows.fetch_one(con.execute("SELECT 1 WHERE 0")) is None
         assert sqlrows.values(fetch_row(con.execute("SELECT 1, 'two', NULL"))) == (1, "two", None)
-    finally:
-        con.close()

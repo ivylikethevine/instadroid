@@ -9,13 +9,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from shared import sqlrows
+from shared.search import fts_query
 from shared.sqlrows import SqlValue
 
 from . import settings
 
 type EtagPart = SqlValue | tuple[SqlValue, ...]  # what an ETag is computed over
 
-MAX_SEARCH_WORDS: int = 32  # FTS5 caps an expression's size; words past this are ignored
+# A post's place in a feed: when it was posted, else when it was saved. The scraper's posts_sort_at
+# indexes (instadroid/db.py) are on this same expression, which SQLite has to match to use them.
+SORT_AT: str = "COALESCE(posted_at, scraped_at)"
 
 
 @contextmanager
@@ -57,10 +60,17 @@ def one_row(con: sqlite3.Connection, sql: str, args: Sequence[SqlValue] = ()) ->
     return _query(con, sql, args, sqlrows.fetch_one, None)
 
 
+def first_values(
+    con: sqlite3.Connection, sql: str, args: Sequence[SqlValue], default: tuple[SqlValue, ...]
+) -> tuple[SqlValue, ...]:
+    """The first row's values, or `default` when there is none (also before the table exists)."""
+    row: sqlite3.Row | None = one_row(con, sql, args)
+    return sqlrows.values(row) if row else default
+
+
 def count(con: sqlite3.Connection, sql: str, args: Sequence[SqlValue] = ()) -> int:
     """The COUNT(*) a query selects, or 0 before the database or table exists."""
-    row: sqlite3.Row | None = one_row(con, sql, args)
-    return (sqlrows.cell_int(row, 0) or 0) if row else 0
+    return _query(con, sql, args, sqlrows.scalar_int, None) or 0
 
 
 # --- reading rows ---------------------------------------------------------------------------------
@@ -86,31 +96,27 @@ def limit(requested: int) -> int:
 
 @dataclass(frozen=True)
 class PostFilter:
-    """What a posts feed is narrowed to: one account, a group's accounts (None = not narrowed, () = no
-    account at all), stored kinds, a start time (an ISO timestamp in UTC, compared with the posted time,
-    else the saved time) and caption text."""
+    """What a posts feed is narrowed to: its accounts (None = not narrowed, () = no account at all; one
+    account is a group of one), stored kinds, a start time (an ISO timestamp in UTC, compared with the
+    posted time, else the saved time) and caption text."""
 
-    user: str | None = None
+    users: tuple[str, ...] | None = None
     kinds: tuple[str, ...] = ()
     since: str | None = None
     q: str | None = None
-    group: tuple[str, ...] | None = None
 
     def where(self) -> tuple[str, list[SqlValue]]:
         """(" WHERE ..." or "", its arguments)."""
         clauses: list[str] = []
         args: list[SqlValue] = []
-        if self.user:
-            clauses.append("username = ?")
-            args.append(self.user)
-        if self.group is not None:
-            clauses.append(f"username IN ({','.join('?' * len(self.group))})")
-            args.extend(self.group)
+        if self.users is not None:
+            clauses.append(f"username IN ({sqlrows.placeholders(len(self.users))})")
+            args.extend(self.users)
         if self.kinds:
-            clauses.append(f"kind IN ({','.join('?' * len(self.kinds))})")
+            clauses.append(f"kind IN ({sqlrows.placeholders(len(self.kinds))})")
             args.extend(self.kinds)
         if self.since:
-            clauses.append("COALESCE(posted_at, scraped_at) >= ?")
+            clauses.append(f"{SORT_AT} >= ?")
             args.append(self.since)
         if self.q:
             clauses.append("caption LIKE ? ESCAPE '\\'")
@@ -124,17 +130,9 @@ def posts(con: sqlite3.Connection, where: PostFilter, requested: int) -> list[sq
     sql, args = where.where()
     return all_rows(
         con,
-        f"SELECT * FROM posts{sql} ORDER BY COALESCE(posted_at, scraped_at) DESC LIMIT ?",
+        f"SELECT * FROM posts{sql} ORDER BY {SORT_AT} DESC LIMIT ?",
         (*args, limit(requested)),
     )
-
-
-def fts_query(q: str) -> str:
-    """A person's search text as an FTS5 query that can't be a syntax error: each word quoted, so
-    nothing in it is an operator, and matched as a prefix; every word must match. "" for blank text.
-    NUL goes first since FTS5 would stop reading the query there, inside an open quote."""
-    words: list[str] = q.replace("\x00", " ").split()[:MAX_SEARCH_WORDS]
-    return " ".join('"' + word.replace('"', '""') + '"*' for word in words)
 
 
 def archive_page(
@@ -159,13 +157,12 @@ def archive_page(
         clauses.append("username = ?")
         args.append(user)
     if before:
-        clauses.append("(COALESCE(posted_at, scraped_at), id) < (?, ?)")
+        clauses.append(f"({SORT_AT}, id) < (?, ?)")
         args.extend(before)
     where: str = " WHERE " + " AND ".join(clauses) if clauses else ""
     return all_rows(
         con,
-        f"SELECT posts.*, COALESCE(posted_at, scraped_at) AS sort_at FROM {source}{where}"
-        " ORDER BY sort_at DESC, id DESC LIMIT ?",
+        f"SELECT posts.*, {SORT_AT} AS sort_at FROM {source}{where} ORDER BY sort_at DESC, id DESC LIMIT ?",
         (*args, limit(requested) + 1),
     )
 
@@ -174,8 +171,10 @@ def extra_slides(con: sqlite3.Connection, post_ids: list[str]) -> dict[str, list
     """{post_id: [extra slide filenames, in order]} for the given posts."""
     out: dict[str, list[str]] = {}
     if post_ids:
-        placeholders: str = ",".join("?" * len(post_ids))
-        sql: str = f"SELECT post_id, file FROM media WHERE post_id IN ({placeholders}) ORDER BY post_id, idx"
+        sql: str = (
+            f"SELECT post_id, file FROM media WHERE post_id IN ({sqlrows.placeholders(len(post_ids))})"
+            " ORDER BY post_id, idx"
+        )
         row: sqlite3.Row
         for row in all_rows(con, sql, post_ids):
             out.setdefault(string(row, 0), []).append(string(row, 1))
@@ -184,8 +183,10 @@ def extra_slides(con: sqlite3.Connection, post_ids: list[str]) -> dict[str, list
 
 def avatar_files(con: sqlite3.Connection, usernames: list[str]) -> dict[str, str]:
     """{username: avatar_file} for the given accounts that have a captured avatar."""
-    placeholders: str = ",".join("?" * len(usernames))
-    sql: str = f"SELECT username, avatar_file FROM accounts WHERE avatar_file IS NOT NULL AND username IN ({placeholders})"
+    sql: str = (
+        "SELECT username, avatar_file FROM accounts WHERE avatar_file IS NOT NULL"
+        f" AND username IN ({sqlrows.placeholders(len(usernames))})"
+    )
     return {string(row, 0): string(row, 1) for row in all_rows(con, sql, usernames)}
 
 
@@ -195,23 +196,23 @@ def feed_signal(
     """Cheap ETag input for /instagram.xml: post count and latest change (updated_at also moves when
     a row is merged in place), extra-slide count, latest avatar refresh and the `alerts` the feed
     shows, scoped to `users` when given (None = every account) so one account's new post doesn't
-    invalidate every other per-account or group feed."""
+    invalidate every other per-account or group feed. A query per table, each with its own default:
+    one table missing (an older database) must not freeze the parts the others give."""
     where: str = ""
     args: tuple[str, ...] = ()
     slides: str = ""
     if users is not None:
-        where, args = f" WHERE username IN ({','.join('?' * len(users))})", users
+        where, args = f" WHERE username IN ({sqlrows.placeholders(len(users))})", users
         slides = f" WHERE post_id IN (SELECT id FROM posts{where})"
-    counts: sqlite3.Row | None = one_row(
-        con, f"SELECT COUNT(*), COALESCE(MAX(COALESCE(updated_at, scraped_at)), '') FROM posts{where}", args
-    )
-    avatar: sqlite3.Row | None = one_row(
-        con, f"SELECT COALESCE(MAX(avatar_updated_at), '') FROM accounts{where}", args
-    )
     return (
-        *(sqlrows.values(counts) if counts else (0, "")),
+        *first_values(
+            con,
+            f"SELECT COUNT(*), COALESCE(MAX(COALESCE(updated_at, scraped_at)), '') FROM posts{where}",
+            args,
+            (0, ""),
+        ),
         count(con, f"SELECT COUNT(*) FROM media{slides}", args),
-        sqlrows.cell(avatar, 0) if avatar else "",
+        *first_values(con, f"SELECT COALESCE(MAX(avatar_updated_at), '') FROM accounts{where}", args, ("",)),
         *(sqlrows.values(a) for a in alerts),
     )
 
@@ -230,12 +231,17 @@ def stories(con: sqlite3.Connection, requested: int) -> list[sqlite3.Row]:
     return all_rows(con, "SELECT * FROM stories ORDER BY scraped_at DESC LIMIT ?", (limit(requested),))
 
 
-def stories_stats(con: sqlite3.Connection) -> tuple[int, str, int]:
+def stories_stats(con: sqlite3.Connection) -> tuple[EtagPart, ...]:
     """(count, latest scraped_at, stories whose text has been read) - the ETag input for /stories.xml.
     The last moves when STORY_OCR reads a story after the run that stored it."""
-    row: sqlite3.Row | None = one_row(con, "SELECT COUNT(*), COALESCE(MAX(scraped_at), '') FROM stories")
-    read: int = count(con, "SELECT COUNT(text) FROM stories")  # 0 before stories.text exists
-    return (sqlrows.cell_int(row, 0) or 0, string(row, 1), read) if row else (0, "", 0)
+    return (
+        *first_values(con, "SELECT COUNT(*), COALESCE(MAX(scraped_at), '') FROM stories", (), (0, "")),
+        count(con, "SELECT COUNT(text) FROM stories"),  # 0 before stories.text exists
+    )
+
+
+def story_count(con: sqlite3.Connection) -> int:
+    return count(con, "SELECT COUNT(*) FROM stories")
 
 
 def story_search(con: sqlite3.Connection, user: str | None, q: str, requested: int) -> list[sqlite3.Row]:
@@ -273,8 +279,7 @@ def has_posts_table(con: sqlite3.Connection) -> bool:
 def user_counts(con: sqlite3.Connection) -> list[sqlite3.Row]:
     return all_rows(
         con,
-        "SELECT username, COUNT(*) AS n, MAX(COALESCE(posted_at, scraped_at)) AS latest"
-        " FROM posts GROUP BY username ORDER BY username",
+        f"SELECT username, COUNT(*) AS n, MAX({SORT_AT}) AS latest FROM posts GROUP BY username ORDER BY username",
     )
 
 
@@ -303,20 +308,9 @@ def run_times(con: sqlite3.Connection) -> tuple[str | None, str | None, str | No
     return (text(row, 0), text(row, 1), text(row, 2)) if row else (None, None, None)
 
 
-def starts_since(con: sqlite3.Connection, cutoff: str) -> list[str]:
-    """Every run's started_at from `cutoff` (an ISO timestamp) on, oldest first: MAX_RUNS_PER_DAY's window."""
-    rows: list[sqlite3.Row] = all_rows(
-        con, "SELECT started_at FROM runs WHERE started_at >= ? ORDER BY started_at", (cutoff,)
-    )
-    return [string(r, 0) for r in rows]
-
-
 def following_state(con: sqlite3.Connection) -> tuple[int, str | None, int]:
     """(accounts on the stored Following list, when it was last refreshed, accounts in a refresh held
     back for being far shorter); zeros before those tables exist."""
     row: sqlite3.Row | None = one_row(con, "SELECT COUNT(*), MAX(updated_at) FROM following")
-    return (
-        (sqlrows.cell_int(row, 0) or 0) if row else 0,
-        text(row, 1) if row else None,
-        count(con, "SELECT COUNT(*) FROM following_pending"),
-    )
+    held: int = count(con, "SELECT COUNT(*) FROM following_pending")
+    return (sqlrows.must_int(row, 0), text(row, 1), held) if row else (0, None, held)

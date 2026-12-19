@@ -37,16 +37,7 @@ jobs:
           python-version: "3.14"
       # The pinned release and checksum read from app/Dockerfile's ADD, so bumping it there carries over.
       - name: Install apkeep
-        run: |
-          url=$(grep -oE 'https://github\.com/EFForg/apkeep/releases/download/[^ ]+' app/Dockerfile || true)
-          sha=$(grep -oE -- '--checksum=sha256:[0-9a-f]{64}' app/Dockerfile | cut -d: -f2 || true)
-          if [ -z "$url" ] || [ -z "$sha" ]; then
-            echo "couldn't read apkeep's URL and checksum from app/Dockerfile" >&2
-            exit 1
-          fi
-          curl -fsSL -o apkeep "$url"
-          echo "$sha  apkeep" | sha256sum -c -
-          chmod +x apkeep
+        run: ./.github/scripts/install_apkeep.sh apkeep
       - name: List builds
         run: ./apkeep -l -a com.instagram.android -d apk-pure > versions.txt
       # check-new-builds only reads igprofiles, which needs nothing beyond typing_extensions, so the

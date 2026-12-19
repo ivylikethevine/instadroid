@@ -8,10 +8,11 @@ import igprofiles
 import pytest
 from devtools import promote_dump
 
-CASES: list[tuple[str, Path]] = sorted(
-    (path.parent.parent.name, path)
-    for path in Path(igprofiles.__file__).parent.glob("v*/fixtures/*.expected.json")
-)
+CASES: list[tuple[str, Path]] = [
+    (profile, path)
+    for profile in igprofiles.available()
+    for path in sorted(igprofiles.fixtures_dir(profile).glob("*.expected.json"))
+]
 
 
 def test_there_is_at_least_one_replay_fixture() -> None:

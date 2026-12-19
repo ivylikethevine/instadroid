@@ -7,24 +7,34 @@ real dump never has (parse_hierarchy() ignores unknown attributes):
   clip="<text>"    tapping the node copies that text to the clipboard
 
 Back presses and swipes use per-screen maps: `back`, `scroll` (swipe up) and `hswipe` (horizontal); a
-swipe down does nothing. Screens in `foreign` are outside Instagram: app_current() reports the
-launcher there, and app_start() brings Instagram back on `launch_screen`.
+swipe down does nothing. The launcher screen is outside Instagram: app_current() reports the launcher
+there, and app_start() brings Instagram back on `launch_screen`. A screenshot is noise seeded by the
+screen's name, so crops of different screens hash differently and the same screen's alike.
 
 A device can misbehave on request: `shell_replies` maps a command prefix to the output it gets or the
-exception it raises ("" matches every command, the first match wins), `fail_taps` lists nodes (by
-content-desc or the id after the slash) whose next tap raises LookupError, once per entry, and
-`clipboard_error` makes reading the clipboard raise.
+exception it raises ("" matches every command, the first match wins; a list answers one entry per call,
+its last repeating), `fail_taps` lists nodes (by content-desc or the id after the slash) whose next tap
+raises LookupError, once per entry, `fail_info` does the same for reading a node's bounds,
+`launch_blocked` ignores that many launches, and `clipboard_error` makes reading the clipboard raise.
+
+What the scraper did is recorded: `history` (every screen shown, the current one last), `taps`, `presses`,
+`swipes`, `typed`, `launches`, `queries` (each selector's keyword arguments), `waits` (each exists()
+timeout), `shell_trips` (each shell round trip) and `shell_calls` (each command a round trip ran).
 
 Only the slice of the uiautomator2 API the scraper actually uses is implemented.
 """
 
+import functools
+import random
 import re
 import zlib
 from collections.abc import Iterable
 
 from instadroid.common import parse_bounds
 from lxml import etree
-from PIL import Image
+from PIL import Image, ImageOps
+
+from tests.support import scripted_reply
 
 IG_PKG: str = "com.instagram.android"
 LAUNCHER_PKG: str = "com.android.launcher3"
@@ -74,6 +84,30 @@ def hierarchy(*children: Node) -> str:
     return etree.tostring(root, encoding="unicode")
 
 
+LAUNCHER: str = hierarchy()
+
+
+@functools.lru_cache(maxsize=256)
+def _parsed(xml: str) -> tuple[etree._Element, ...]:
+    """A screen's nodes, parsed once per distinct XML: the fakes only read them."""
+    return tuple(etree.fromstring(xml.encode()).iter("node"))
+
+
+@functools.cache
+def _screen_image(screen: str) -> Image.Image:
+    rng: random.Random = random.Random(zlib.crc32(screen.encode()))
+    noise: Image.Image = Image.frombytes(
+        "L", (WIDTH // 8, HEIGHT // 8), rng.randbytes(WIDTH // 8 * (HEIGHT // 8))
+    )
+    return ImageOps.fit(noise, (WIDTH, HEIGHT)).convert("RGB")
+
+
+def screen_image(screen: str) -> Image.Image:
+    """The screenshot FakeDevice takes on `screen`: photo-like noise seeded by its name (a copy, free to draw
+    on)."""
+    return _screen_image(screen).copy()
+
+
 class Out:
     def __init__(self, output: str) -> None:
         self.output: str = output
@@ -90,6 +124,11 @@ def _area(n: etree._Element) -> int:
     y2: int
     x1, y1, x2, y2 = _bounds(n)
     return (x2 - x1) * (y2 - y1)
+
+
+def _labels(n: etree._Element) -> tuple[str, str]:
+    """What fail_taps and fail_info name a node by: its content-desc and the id after the slash."""
+    return n.get("content-desc") or "", (n.get("resource-id") or "").rpartition("/")[2]
 
 
 def _matches(n: etree._Element, key: str, value: str | list[str]) -> bool:
@@ -124,6 +163,7 @@ class FakeSelector:
         return found if self._index is None else found[self._index : self._index + 1]
 
     def exists(self, timeout: float = 0) -> bool:
+        self._dev.waits.append(timeout)
         return bool(self._nodes())
 
     @property
@@ -147,6 +187,11 @@ class FakeSelector:
         found: list[etree._Element] = self._nodes()
         if not found:
             raise LookupError(f"no node matches {self._kw}")
+        label: str
+        for label in _labels(found[0]):
+            if label in self._dev.fail_info:
+                self._dev.fail_info.remove(label)
+                raise LookupError(f"node vanished: {label}")
         x1: int
         x2: int
         y1: int
@@ -168,18 +213,17 @@ class FakeDevice:
         back: dict[str, str] | None = None,
         scroll: dict[str, str] | None = None,
         hswipe: dict[str, str] | None = None,
-        foreign: Iterable[str] = ("launcher",),
         launch_screen: str = "home",
-        launch_blocked: bool = False,
+        launch_blocked: int = 0,
         installed: Iterable[str] = (IG_PKG,),
         ig_version: str = "445.0.0.45.83",
-        shell_replies: dict[str, str | Exception] | None = None,
+        shell_replies: dict[str, str | Exception | list[str | Exception]] | None = None,
         fail_taps: Iterable[str] = (),
     ) -> None:
-        self.screens = {"launcher": hierarchy(), **screens}
-        self.screen = start
+        self.screens = {"launcher": LAUNCHER, **screens}
+        self.history = [start]
         self.back, self.scroll, self.hswipe = back or {}, scroll or {}, hswipe or {}
-        self.foreign, self.launch_screen, self.launch_blocked = set(foreign), launch_screen, launch_blocked
+        self.launch_screen, self.launch_blocked = launch_screen, launch_blocked
         self.installed, self.ig_version = list(installed), ig_version
         self.props = {
             "ro.build.version.release": "13",
@@ -189,28 +233,38 @@ class FakeDevice:
         self._clipboard: str | None = ""
         self.clipboard_settable: bool = True  # False: set_clipboard() changes nothing
         self.clipboard_error: Exception | None = None
-        self.shell_replies: dict[str, str | Exception] = shell_replies or {}
+        self.shell_replies: dict[str, str | Exception | list[str | Exception]] = shell_replies or {}
         self.fail_taps: list[str] = list(fail_taps)
-        self.history = [start]
+        self.fail_info: list[str] = []
         self.taps: list[tuple[int, int]] = []
         self.presses: list[str] = []
         self.swipes: list[tuple[int, int, int, int]] = []
         self.typed: list[tuple[int | None, str]] = []
-        self.launches: list[str | None] = []
+        self.launches: list[tuple[str, str | None]] = []
+        self.queries: list[dict[str, str | list[str]]] = []
+        self.waits: list[float] = []
+        self.shell_trips: list[str] = []
         self.shell_calls: list[str] = []
 
     # --- state --------------------------------------------------------------------------------
+    @property
+    def screen(self) -> str:
+        return self.history[-1]
+
+    @screen.setter
+    def screen(self, screen: str) -> None:
+        self._go(screen)
+
     def _go(self, screen: str | None) -> None:
         if screen:
-            self.screen = screen
             self.history.append(screen)
 
     def nodes(self) -> list[etree._Element]:
-        return list(etree.fromstring(self.screens[self.screen].encode()).iter("node"))
+        return list(_parsed(self.screens[self.screen]))
 
     def tap(self, n: etree._Element) -> None:
         label: str
-        for label in (n.get("content-desc") or "", (n.get("resource-id") or "").rpartition("/")[2]):
+        for label in _labels(n):
             if label in self.fail_taps:
                 self.fail_taps.remove(label)
                 raise LookupError(f"node gone: {label}")
@@ -220,6 +274,7 @@ class FakeDevice:
 
     # --- uiautomator2 API ---------------------------------------------------------------------
     def __call__(self, **kwargs: str | list[str]) -> FakeSelector:
+        self.queries.append(kwargs)
         return FakeSelector(self, kwargs)
 
     @property
@@ -240,9 +295,7 @@ class FakeDevice:
         return self.screens[self.screen]
 
     def screenshot(self) -> Image.Image:
-        # A solid colour per screen: crops of different screens hash differently, same screen alike.
-        c: int = zlib.crc32(self.screen.encode())
-        return Image.new("RGB", (WIDTH, HEIGHT), (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF))
+        return screen_image(self.screen)
 
     def window_size(self) -> tuple[int, int]:
         return WIDTH, HEIGHT
@@ -254,33 +307,37 @@ class FakeDevice:
         return list(self.installed)
 
     def install(self, pkg: str = IG_PKG) -> None:
-        """Not part of the real uiautomator2 API; a test hook so a fake `adb install` (mocked at
-        the subprocess level in scraper tests) can flip app_list() from absent to present."""
+        """Not part of the real uiautomator2 API; a test hook so a fake `adb install` can flip app_list()
+        from absent to present."""
         if pkg not in self.installed:
             self.installed.append(pkg)
 
     def app_current(self) -> dict[str, str]:
-        return {"package": LAUNCHER_PKG if self.screen in self.foreign else IG_PKG}
+        return {"package": LAUNCHER_PKG if self.screen == "launcher" else IG_PKG}
 
     def app_start(self, package_name: str, activity: str | None = None, stop: bool = False) -> None:
-        self.launches.append(activity)
-        if package_name == IG_PKG and self.screen in self.foreign and not self.launch_blocked:
+        self.launches.append((package_name, activity))
+        if self.launch_blocked > 0:
+            self.launch_blocked -= 1
+        elif package_name == IG_PKG and self.screen == "launcher":
             self._go(self.launch_screen)
 
     def shell(self, cmdargs: str | list[str], timeout: float = 60) -> Out:
         joined: str = " ".join(cmdargs) if isinstance(cmdargs, list) else cmdargs
+        self.shell_trips.append(joined)
         self.shell_calls.extend(joined.split("; "))  # one entry per command, as the device's sh runs them
-        prefix: str
-        reply: str | Exception
-        for prefix, reply in self.shell_replies.items():
-            if joined.startswith(prefix):
-                if isinstance(reply, Exception):
-                    raise reply
-                return Out(reply)
+        reply: str | Exception | None = scripted_reply(self.shell_replies, joined, None)
+        if isinstance(reply, Exception):
+            raise reply
+        if reply is not None:
+            return Out(reply)
         if "resolve-activity" in joined:
             return Out(f"priority=0 preferredOrder=0\n{IG_PKG}/com.instagram.mainactivity.LauncherActivity")
+        if joined.startswith("pm path"):
+            return Out(f"package:/data/app/{IG_PKG}-1/base.apk" if IG_PKG in self.installed else "")
         if joined.startswith("dumpsys package"):
-            return Out(f"  Package [{IG_PKG}]\n    versionName={self.ig_version}\n")
+            installed: bool = IG_PKG in self.installed
+            return Out(f"  Package [{IG_PKG}]\n    versionName={self.ig_version}\n" if installed else "")
         if joined.startswith("getprop "):
             return Out("\n".join(self.props.get(c.split()[-1], "") for c in joined.split("; ")))
         return Out("")

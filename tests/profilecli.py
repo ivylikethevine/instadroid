@@ -21,8 +21,3 @@ def host_state(**changes: Unpack[HostChanges]) -> new_profile.HostState:
         redroid_running=True, app_running=False, redroid_mem="1.0GiB / 3GiB", host_available_mib=8000
     )
     return dataclasses.replace(healthy, **changes)
-
-
-def decline(prompt: str) -> bool:
-    """new_profile._confirm answered no."""
-    return False

@@ -78,7 +78,7 @@ def _image_size_cached(path: str, mtime_ns: int, size: int) -> tuple[int, int] |
         return None
 
 
-def _image_size(file: str) -> tuple[int, int] | None:
+def image_size(file: str) -> tuple[int, int] | None:
     """Dimensions of a stored media file (relative to MEDIA_DIR), or None if it's missing."""
     path: Path = settings.MEDIA_DIR / file
     st: os.stat_result
@@ -89,21 +89,19 @@ def _image_size(file: str) -> tuple[int, int] | None:
     return _image_size_cached(str(path), st.st_mtime_ns, st.st_size)
 
 
-def img(file: str) -> str:
-    """An <img> for a stored media file. width/height let a reader reserve the space before the
-    image loads; the inline max-width/height:auto keeps a reader that honours those attributes but
-    narrows the column from stretching it."""
-    dims: tuple[int, int] | None = _image_size(file)
+def img(file: str, dims: tuple[int, int] | None) -> str:
+    """An <img> for a stored media file of size `dims` (image_size). width/height let a reader reserve
+    the space before the image loads; the inline max-width/height:auto keeps a reader that honours
+    those attributes but narrows the column from stretching it."""
     size: str = f' width="{dims[0]}" height="{dims[1]}" style="max-width:100%;height:auto"' if dims else ""
     return f'<img src="{media_url(file)}" alt=""{size} />'
 
 
-def thumbnail(fe: FeedEntry, file: str) -> None:
+def thumbnail(fe: FeedEntry, file: str, dims: tuple[int, int] | None) -> None:
     """Attach a Media RSS <media:thumbnail> (the full cover image, with its dimensions when known)
     for readers that show a picture in list view. Needs fg.load_extension("media"), which adds
     `fe.media` at runtime (new_feed() always loads it)."""
     thumb: dict[str, str] = {"url": media_url(file)}
-    dims: tuple[int, int] | None
-    if dims := _image_size(file):
+    if dims:
         thumb |= {"width": str(dims[0]), "height": str(dims[1])}
     fe.media.thumbnail(thumb)

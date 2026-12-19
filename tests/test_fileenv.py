@@ -35,15 +35,18 @@ def test_an_unreadable_file_is_an_error_not_an_empty_secret(tmp_path: Path) -> N
 
 
 def test_a_choice_setting_falls_back_to_its_default_with_a_warning(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("IG_TEST_CHOICE", " Chrono ")
-    assert config._choice("IG_TEST_CHOICE", "following", ("following", "chrono")) == "chrono"
-    monkeypatch.setenv("IG_TEST_CHOICE", "sideways")
-    assert config._choice("IG_TEST_CHOICE", "following", ("following", "chrono")) == "following"
+    allowed: tuple[str, ...] = ("following", "chrono")
+    assert (
+        config.env_choice("IG_TEST_CHOICE", "following", allowed, {"IG_TEST_CHOICE": " Chrono "}) == "chrono"
+    )
+    assert (
+        config.env_choice("IG_TEST_CHOICE", "following", allowed, {"IG_TEST_CHOICE": "sideways"})
+        == "following"
+    )
     assert "WARN: unknown IG_TEST_CHOICE 'sideways'; falling back to following" in capsys.readouterr().out
-    monkeypatch.delenv("IG_TEST_CHOICE")
-    assert config._choice("IG_TEST_CHOICE", "following", ("following", "chrono")) == "following"
+    assert config.env_choice("IG_TEST_CHOICE", "following", allowed, {}) == "following"
 
 
 @pytest.mark.parametrize(
@@ -59,18 +62,11 @@ def test_a_choice_setting_falls_back_to_its_default_with_a_warning(
         ("", False),
     ],
 )
-def test_a_flag_setting_reads_the_usual_spellings(
-    monkeypatch: pytest.MonkeyPatch, value: str, expected: bool
-) -> None:
-    monkeypatch.setenv("IG_TEST_FLAG", value)
-    assert config._flag("IG_TEST_FLAG", not expected) is expected
+def test_a_flag_setting_reads_the_usual_spellings(value: str, expected: bool) -> None:
+    assert config.env_flag("IG_TEST_FLAG", not expected, {"IG_TEST_FLAG": value}) is expected
 
 
-def test_a_flag_setting_falls_back_to_its_default_with_a_warning(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setenv("IG_TEST_FLAG", "maybe")
-    assert config._flag("IG_TEST_FLAG", False) is False
+def test_a_flag_setting_falls_back_to_its_default_with_a_warning(capsys: pytest.CaptureFixture[str]) -> None:
+    assert config.env_flag("IG_TEST_FLAG", False, {"IG_TEST_FLAG": "maybe"}) is False
     assert "WARN: unknown IG_TEST_FLAG 'maybe'; falling back to 0" in capsys.readouterr().out
-    monkeypatch.delenv("IG_TEST_FLAG")
-    assert config._flag("IG_TEST_FLAG", True) is True
+    assert config.env_flag("IG_TEST_FLAG", True, {}) is True

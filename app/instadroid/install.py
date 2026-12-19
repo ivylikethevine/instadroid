@@ -7,15 +7,12 @@ from pathlib import Path
 
 import igprofiles
 
-from . import config, device, uidevice, versioning
+from . import adbcli, config, device, uidevice, versioning
 from .common import log
 from .device import DeviceNotReady
 
 NOTIFICATION_PERMISSION: str = "android.permission.POST_NOTIFICATIONS"
 SNAPSHOT_GLOB: str = "android-*.tar.gz"  # what scripts/snapshot-android-data.sh writes
-# Warnings an in-run update leaves for the run's record (navigation's forced-update replace), drained
-# by take_warnings().
-_WARNINGS: list[str] = []
 
 
 def snapshot_problem(now: float | None = None) -> str | None:
@@ -39,19 +36,6 @@ def snapshot_problem(now: float | None = None) -> str | None:
     return (
         f"the newest /data snapshot is {days:.0f} days old (SNAPSHOT_MAX_DAYS={config.SNAPSHOT_MAX_DAYS:g})"
     )
-
-
-def warn(message: str) -> None:
-    """Log a warning and keep it for the current run's record."""
-    log(f"WARN: {message}")
-    _WARNINGS.append(message)
-
-
-def take_warnings() -> list[str]:
-    """The warnings kept since the last call, which clears them."""
-    taken: list[str] = _WARNINGS.copy()
-    _WARNINGS.clear()
-    return taken
 
 
 def _apk_version(version: str | None = None) -> str:
@@ -101,12 +85,11 @@ def _fetch_instagram_apk(version: str | None = None) -> list[Path]:
     if not cached:
         raise DeviceNotReady(f"apkeep reported success but no {config.IG_PKG} apk was found in {cache_dir}")
     # The base APK (no "config." prefix) has to be install-multiple's first argument; order among
-    # the config.*.apk splits themselves doesn't matter to adb.
-    base: list[Path] = [p for p in cached if not p.name.startswith("config.")]
-    splits: list[Path] = [p for p in cached if p.name.startswith("config.")]
-    if not base:
+    # the config.*.apk splits themselves doesn't matter to adb. The sort is stable.
+    apks: list[Path] = sorted(cached, key=lambda p: p.name.startswith("config."))
+    if apks[0].name.startswith("config."):
         raise DeviceNotReady(f"no base apk (only config.* splits) found in {cached[0].parent}")
-    return base + splits
+    return apks
 
 
 def _cached_apks(cache_dir: Path) -> list[Path]:
@@ -139,16 +122,17 @@ def install_instagram(d: uidevice.Device, version: str | None = None, downgrade:
     """
     apks: list[Path] = _fetch_instagram_apk(version)
     flags: list[str] = ["-r", "-d"] if downgrade else []
-    cmd: list[str] = [
-        "adb",
-        "-s",
-        config.ADB_ADDR,
-        "install-multiple" if len(apks) > 1 else "install",
-        *flags,
-        *map(str, apks),
-    ]
+    args: list[str] = ["install-multiple" if len(apks) > 1 else "install", *flags, *map(str, apks)]
     log(f"installing {config.IG_PKG} ({len(apks)} apk(s))")
-    _run_checked(cmd, f"adb install of {config.IG_PKG}")
+    what: str = f"adb install of {config.IG_PKG}"
+    done: subprocess.CompletedProcess[str]
+    try:
+        done = adbcli.adb_call(args, config.ADB_ADDR, config.APK_FETCH_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as e:
+        stderr: str = getattr(e, "stderr", "") or ""
+        raise DeviceNotReady(f"{what} failed: {e!r}: {stderr[-2000:]}") from e
+    if done.returncode != 0:
+        raise DeviceNotReady(f"{what} failed: exit {done.returncode}: {done.stderr[-2000:]}")
     # Deny the notification permission for good: on a fresh install Android 13's prompt for it takes the
     # foreground over the feed, and every screen then parses nothing.
     d.shell(["pm", "set-permission-flags", config.IG_PKG, NOTIFICATION_PERMISSION, "user-set", "user-fixed"])

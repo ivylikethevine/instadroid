@@ -6,9 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx2 import Response
 
-from tests.feedclient import make_app
-
-TOKEN: str = "s3cret-token"
+from tests.feedclient import TOKEN, make_app
 
 
 def test_subscribe_page_spells_the_urls_for_the_address_it_was_opened_at(
@@ -41,8 +39,7 @@ def test_subscribe_page_uses_public_url_when_it_is_set(
 
 
 def test_subscribe_page_carries_the_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("FEED_TOKEN", TOKEN)
-    client: TestClient = make_app(tmp_path, monkeypatch)
+    client: TestClient = make_app(tmp_path, monkeypatch, token=TOKEN)
     assert client.get("/subscribe").status_code == 401
     body: str = client.get("/subscribe", params={"token": TOKEN}).text
     assert f"<code>http://feed.test/instagram.xml?token={TOKEN}</code>" in body
@@ -62,8 +59,7 @@ def test_subscribe_page_warns_about_a_loopback_address(
 
     # Listening on every address already: the loopback URL is still only for a reader on this host.
     monkeypatch.setenv("FEED_HOST", "0.0.0.0")
-    monkeypatch.setenv("FEED_TOKEN", TOKEN)
-    client = make_app(tmp_path, monkeypatch, seed="", public_url=None)  # already seeded
+    client = make_app(tmp_path, monkeypatch, seed="", public_url=None, token=TOKEN)  # already seeded
     body = client.get("/subscribe", params={"token": TOKEN}, headers={"host": "127.0.0.1:8000"}).text
     assert "only a reader on this host" in body
     assert "FEED_HOST=0.0.0.0" not in body
@@ -76,23 +72,3 @@ def test_subscribe_page_says_when_the_database_is_not_there_yet(
     r: Response = client.get("/subscribe")
     assert r.status_code == 200
     assert "has not created its database yet" in r.text
-
-
-@pytest.mark.parametrize(
-    ("base", "entry"),
-    [
-        ("http://127.0.0.1:8000", "127.0.0.1:8000"),
-        ("http://10.0.0.5", "10.0.0.5:80"),
-        ("https://nas.lan", "nas.lan:443"),
-        ("http://[fd00::1]:8000", "[fd00::1]:8000"),
-        ("http://203.0.113.9:8000", "203.0.113.9:8000"),  # documentation range: not global
-        ("http://8.8.8.8:8000", None),
-    ],
-)
-def test_allow_entry_is_freshrss_s_host_and_port(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base: str, entry: str | None
-) -> None:
-    make_app(tmp_path, monkeypatch)
-    from feedserver import subscribe  # the copy make_app imported
-
-    assert subscribe.allow_entry(base) == entry

@@ -10,25 +10,21 @@ from fastapi.testclient import TestClient
 from httpx2 import Response
 from instadroid import config, ocr
 from PIL import Image, ImageDraw, ImageFont
-from shared import sqlrows
 from shared.sqlrows import SqlValue
 
 from tests.feedclient import make_app
-from tests.support import fake_run, insert_story
+from tests.support import fake_run, insert_story, sql_rows
 
 
 def _story(con: sqlite3.Connection, story_id: str, scraped_at: str, username: str = "alice") -> Path:
     """A stored story with a frame on disk; its path."""
     media: str = f"stories/{story_id}.png"
-    path: Path = config.MEDIA_DIR / media
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (10, 10), "white").save(path)
     insert_story(con, story_id, scraped_at, username=username, media_file=media)
-    return path
+    return config.MEDIA_DIR / media
 
 
 def _rows(con: sqlite3.Connection, sql: str) -> list[tuple[SqlValue, ...]]:
-    return [sqlrows.values(r) for r in sqlrows.fetch_all(con.execute(sql))]
+    return sql_rows(con.execute(sql))
 
 
 def _texts(con: sqlite3.Connection) -> dict[SqlValue, SqlValue]:

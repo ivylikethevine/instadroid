@@ -27,6 +27,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -38,9 +39,10 @@ import igprofiles
 from instadroid import versioning
 from lxml import etree
 from shared import sqlrows
+from shared.fileenv import env_secret
 
 from devtools import ROOT
-from devtools.promote_dump import PLACEHOLDER_KINDS, identifiers
+from devtools.promote_dump import PLACEHOLDER_KINDS, identifiers, word_pattern
 
 ALLOWLIST: Path = Path(__file__).with_name("leak_allowlist.txt")
 # Shorter identifiers match ordinary words and code too often to be worth reporting.
@@ -69,7 +71,9 @@ _COLUMNS: tuple[tuple[str, str, str], ...] = (
 )
 # An Instagram shortcode: what a permalink names a post by, and a stored post's id when it has one.
 _SHORTCODE: re.Pattern[str] = re.compile(r"[A-Za-z0-9_-]{10,14}")
-_PERMALINK: re.Pattern[str] = re.compile(r"instagram\.com/(?:p|reels?|tv)/([A-Za-z0-9_-]+)")
+_POST_PATHS: str = r"p|reels?|tv"  # instagram.com/<this>/<shortcode> is a post
+# A post's permalink; group "id" is its shortcode.
+_PERMALINK: re.Pattern[str] = re.compile(rf"instagram\.com/(?:{_POST_PATHS})/(?P<id>[A-Za-z0-9_-]+)")
 _HANDLE: str = r"[A-Za-z0-9_.]{2,30}"
 # Leak-shaped text; group "id" is the account or shortcode it names.
 type Shape = tuple[str, re.Pattern[str]]  # (kind, pattern)
@@ -77,12 +81,15 @@ _SHAPES: tuple[Shape, ...] = (
     ("posted a", re.compile(rf"(?<![\w.])(?P<id>{_HANDLE}) posted a\b")),
     ("'s story", re.compile(rf"(?<![\w.])(?P<id>{_HANDLE})'s story\b")),
     ("and N others", re.compile(rf"(?<![\w.])(?P<id>{_HANDLE}) and \d[\d,]* others?\b")),
-    ("post URL", re.compile(r"instagram\.com/(?:p|reels?|tv)/(?P<id>[A-Za-z0-9_-]+)")),
+    ("post URL", _PERMALINK),
     (
         "profile URL",
-        re.compile(rf"instagram\.com/(?!(?:p|reels?|tv|explore|stories|accounts)/)(?P<id>{_HANDLE})"),
+        re.compile(rf"instagram\.com/(?!(?:{_POST_PATHS}|explore|stories|accounts)/)(?P<id>{_HANDLE})"),
     ),
 )
+# Files under a data directory that can't be a database, so _is_sqlite() needn't open them: media and
+# hierarchy dumps, by far the most files there.
+_NOT_DATABASE: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".xml"})
 # promote-dump's placeholders: user1, Place 2, Display 3, ...
 _PLACEHOLDER: re.Pattern[str] = re.compile("|".join(rf"{re.escape(p)}\d+" for p in PLACEHOLDER_KINDS))
 
@@ -144,7 +151,7 @@ def from_database(path: Path) -> dict[str, str]:
                 link: re.Match[str]
                 if column == "url":
                     for link in _PERMALINK.finditer(value):
-                        _add(found, link.group(1), kind)
+                        _add(found, link["id"], kind)
                 elif kind != "shortcode" or _is_shortcode(value):
                     _add(found, value, kind)
     return found
@@ -192,24 +199,28 @@ def from_dump(path: Path) -> dict[str, str]:
 
 
 def from_env(path: Path) -> dict[str, str]:
-    """The logged-in account from an .env file: IG_USERNAME, or the file IG_USERNAME_FILE names."""
-    found: dict[str, str] = {}
+    """The logged-in account from an .env file: IG_USERNAME, or the file IG_USERNAME_FILE names, read
+    the way the app reads them (shared/fileenv.py). A setting the app would refuse (both set, or a file
+    that can't be read here) is skipped with a note."""
+    environ: dict[str, str] = {}
     line: str
     for line in path.read_text().splitlines():
         key: str
         value: str
         key, _, value = line.strip().partition("=")
-        value = value.strip().strip("'\"")
-        if key == "IG_USERNAME" and value:
-            found[value] = "username"
-        elif key == "IG_USERNAME_FILE" and value and Path(value).is_file():
-            found[Path(value).read_text().strip()] = "username"
-    return found
+        environ[key] = value.strip().strip("'\"")
+    username: str
+    try:
+        username = env_secret("IG_USERNAME", environ)
+    except RuntimeError as e:
+        print(f"leak-scan: {path}: {e}; skipped", file=sys.stderr)
+        return {}
+    return {username: "username"} if username else {}
 
 
-def collect(data_dirs: Sequence[Path], env_files: Sequence[Path]) -> dict[str, str]:
+def collect(data_dirs: Sequence[Path], env_files: Sequence[Path], allowed: frozenset[str]) -> dict[str, str]:
     """{identifier: kind} from every data directory and .env file given (a missing one is skipped),
-    leaving out the too short, the purely numeric and the placeholders."""
+    leaving out the too short, the purely numeric and the placeholders and `allowed` names."""
     found: dict[str, str] = {}
     data_dir: Path
     for data_dir in data_dirs:
@@ -218,17 +229,16 @@ def collect(data_dirs: Sequence[Path], env_files: Sequence[Path]) -> dict[str, s
             continue
         path: Path
         for path in _data_files(data_dir):
-            if _is_sqlite(path):
-                found.update(from_database(path))
-            elif path.suffix == ".xml" and "debug" in path.relative_to(data_dir).parts:
+            if path.suffix == ".xml" and "debug" in path.relative_to(data_dir).parts:
                 found.update(from_dump(path))
+            elif path.suffix.lower() not in _NOT_DATABASE and _is_sqlite(path):
+                found.update(from_database(path))
             else:
                 found.update(from_media(path, data_dir))
     env_file: Path
     for env_file in env_files:
         if env_file.is_file():
             found.update(from_env(env_file))
-    allowed: frozenset[str] = allowlist()
     return {
         value: kind
         for value, kind in found.items()
@@ -261,19 +271,9 @@ class Scanner:
         self.kinds: dict[str, str] = {
             (value.lower() if kind == "username" else value): kind for value, kind in found.items()
         }
-        ordered: list[str] = sorted(found, key=len, reverse=True)  # "ab_c" before "ab"
-        # Whole words only, so "ab" doesn't match inside "ab_c" or "ab.c".
-        self.pattern: re.Pattern[str] | None = (
-            re.compile(
-                "|".join(
-                    rf"(?<![\w.])(?i:{re.escape(value)})(?!\w)"
-                    if found[value] == "username"
-                    else rf"(?<![\w.]){re.escape(value)}(?!\w)"
-                    for value in ordered
-                )
-            )
-            if ordered
-            else None
+        # Whole words only, as promote-dump replaces them.
+        self.pattern: re.Pattern[str] | None = word_pattern(
+            found, folded=frozenset(v for v, kind in found.items() if kind == "username")
         )
 
     def line(self, text: str, where: str) -> list[Finding]:
@@ -297,6 +297,21 @@ def _git(*args: str, root: Path) -> str:
     return subprocess.run(
         ["git", *args], cwd=root, capture_output=True, check=True, text=True, errors="replace"
     ).stdout
+
+
+def _git_lines(*args: str, root: Path) -> Iterator[str]:
+    """`git`'s output a line at a time as it comes, so a whole history never sits in memory."""
+    cmd: list[str] = ["git", *args]
+    proc: subprocess.Popen[str]
+    with subprocess.Popen(
+        cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace"
+    ) as proc:
+        assert proc.stdout is not None
+        line: str
+        for line in map(str, proc.stdout):  # typeshed types a Popen's pipe as IO[Any]; these are str lines
+            yield line.removesuffix("\n")
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
 
 
 def scan_tree(scanner: Scanner, root: Path) -> list[Finding]:
@@ -325,9 +340,9 @@ def scan_history(scanner: Scanner, root: Path) -> list[Finding]:
     commit: str = ""
     path: str = ""
     line: str
-    for line in _git(
+    for line in _git_lines(
         "log", "--all", "-p", "-U0", "--no-color", "--no-ext-diff", "--format=commit %H", root=root
-    ).splitlines():
+    ):
         if line.startswith("commit "):
             commit = line.removeprefix("commit ")[:12]
         elif line.startswith("+++ "):
@@ -360,18 +375,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--env", type=Path, action="append", help="a deployment's .env (default: .env); repeat")
     ap.add_argument("--no-history", dest="history", action="store_false", help="search the working tree only")
     opts: Options = ap.parse_args(argv, namespace=Options())
-    found: dict[str, str] = collect(opts.data or [ROOT / "local" / "data"], opts.env or [ROOT / ".env"])
-    kinds: dict[str, int] = {}
-    kind: str
-    for kind in found.values():
-        kinds[kind] = kinds.get(kind, 0) + 1
+    allowed: frozenset[str] = allowlist()
+    found: dict[str, str] = collect(
+        opts.data or [ROOT / "local" / "data"], opts.env or [ROOT / ".env"], allowed
+    )
+    kinds: Counter[str] = Counter(found.values())
     print(
         f"searching for {len(found)} identifiers"
         + (f" ({', '.join(f'{n} {k}' for k, n in sorted(kinds.items()))})" if kinds else "")
         + " and leak-shaped text",
         file=sys.stderr,
     )
-    scanner: Scanner = Scanner(found, allowlist())
+    scanner: Scanner = Scanner(found, allowed)
     findings: list[Finding] = scan_tree(scanner, ROOT) + (scan_history(scanner, ROOT) if opts.history else [])
     finding: Finding
     for finding in findings:

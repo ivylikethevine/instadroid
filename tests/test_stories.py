@@ -3,7 +3,6 @@ viewer that closes before it's read, a Home feed that can't be reached or recove
 """
 
 import sqlite3
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -11,28 +10,16 @@ import pytest
 from instadroid import (
     config,
     parsing,
+    retention,
     stories,
 )
-from PIL import Image, ImageDraw, ImageFile, ImageOps, ImageStat
+from PIL import Image, ImageDraw, ImageFile, ImageStat
 from shared import sqlrows
 
-from tests.deviceflows import feed_device, following_screen
+from tests.deviceflows import feed_device, following_screen, story_frame
 from tests.fakedevice import HEIGHT, WIDTH, FakeDevice, hierarchy, node
 
 pytestmark: pytest.MarkDecorator = pytest.mark.usefixtures("fast_offline")
-
-_NOISE: Image.Image = Image.effect_noise((WIDTH // 8, HEIGHT // 8), 80)  # random, so generated once
-
-
-def _frame() -> Image.Image:
-    """A photo-like screenshot: FakeDevice's own solid colour can read as a blank frame."""
-    return ImageOps.fit(_NOISE, (WIDTH, HEIGHT)).convert("RGB")
-
-
-def _home_device(screenshot: Callable[[], Image.Image] = _frame) -> FakeDevice:
-    d: FakeDevice = feed_device(start="home")
-    d.screenshot = screenshot
-    return d
 
 
 def test_capture_story_skips_an_item_without_usable_bounds() -> None:
@@ -45,13 +32,14 @@ def test_capture_story_skips_an_item_without_usable_bounds() -> None:
 def test_a_story_that_closes_before_it_is_read_is_skipped_with_a_dump(
     con: sqlite3.Connection, fast_offline: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    class AutoExiting(FakeDevice):
+    d: FakeDevice = feed_device(start="home")
+    d.back["story_alice"] = "home"
+
+    def dump_hierarchy() -> str:
         """The viewer answers the cheap exists() check, then is gone by the time of the full dump."""
+        return hierarchy() if d.screen == "story_alice" else d.screens[d.screen]
 
-        def dump_hierarchy(self) -> str:
-            return hierarchy() if self.screen == "story_alice" else super().dump_hierarchy()
-
-    d: AutoExiting = AutoExiting(feed_device(start="home").screens, "home", back={"story_alice": "home"})
+    d.dump_hierarchy = dump_hierarchy
     assert stories.scrape_stories(d, con) == 0
     assert "closed before it could be read" in capsys.readouterr().out
     assert (fast_offline / "debug" / "story_alice_hierarchy.xml").exists()
@@ -70,61 +58,53 @@ def test_scrape_stories_skips_the_run_when_home_is_out_of_reach(
 def test_scrape_stories_stops_early_when_home_cannot_be_recovered(
     con: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    class Stubborn(FakeDevice):
-        """Ejected to the launcher by alice's story; the next few relaunches are ignored, then the
-        run's own return to the feed works, so the early stop is what gets tested, not a crash."""
-
-        ignored: int = 3
-
-        def app_start(self, package_name: str, activity: str | None = None, stop: bool = False) -> None:
-            if self.ignored > 0:
-                self.ignored -= 1
-                self.launches.append(activity)
-                return
-            super().app_start(package_name, activity, stop)
-
-    base: FakeDevice = feed_device(start="home")
-    d: Stubborn = Stubborn(base.screens, "home", back=base.back)
-    d.screenshot = _frame
+    # Ejected to the launcher by alice's story; the next few relaunches are ignored, then the run's own
+    # return to the feed works, so the early stop is what gets tested, not a crash.
+    d: FakeDevice = feed_device(start="home")
+    d.launch_blocked = 3
     assert stories.scrape_stories(d, con) == 1  # alice; bob's stale coordinates were never tapped
     assert len(d.taps) == 1
-    assert d.ignored == 0
+    assert d.launch_blocked == 0
     assert "could not recover the Home feed" in capsys.readouterr().out
     assert d.screen == "following"  # the run still ended up back on its feed
 
 
 def test_a_byte_identical_recapture_is_dropped_by_the_stories_table(con: sqlite3.Connection) -> None:
     # The perceptual check only looks a day back; an older row with the same content digest still
-    # blocks the insert, and the fresh crop is removed rather than left orphaned.
-    assert stories.scrape_stories(_home_device(), con) == 1
+    # blocks the insert, and the fresh crop goes in the run's orphan sweep.
+    assert stories.scrape_stories(feed_device(), con) == 1
     stale: str = (datetime.now(UTC) - timedelta(days=2)).isoformat()
     con.execute("UPDATE stories SET scraped_at=?", (stale,))
     con.commit()
 
-    assert stories.scrape_stories(_home_device(), con) == 0
+    assert stories.scrape_stories(feed_device(), con) == 0
 
     assert sqlrows.scalar(con.execute("SELECT COUNT(*) FROM stories")) == 1
+    retention.prune_old_posts(con)
     assert len(list((config.MEDIA_DIR / "stories").iterdir())) == 1
 
 
 def test_a_story_is_saved_whole_and_identified_by_what_is_below_its_header(con: sqlite3.Connection) -> None:
-    assert stories.scrape_stories(_home_device(), con) == 1
+    assert stories.scrape_stories(feed_device(), con) == 1
     saved: ImageFile.ImageFile
     with Image.open(next((config.MEDIA_DIR / "stories").iterdir())) as saved:
         assert saved.size == (WIDTH, 2200 - 150)  # the viewer's whole media container
 
     def other_header() -> Image.Image:
         """The same frame an hour on: only the header overlay (down to y=400) reads differently."""
-        img: Image.Image = _frame()
+        img: Image.Image = story_frame()
         ImageDraw.Draw(img).rectangle((0, 150, WIDTH, 399), fill="white")
         return img
 
-    assert stories.scrape_stories(_home_device(other_header), con) == 0
+    d: FakeDevice = feed_device()
+    d.screenshot = other_header
+    assert stories.scrape_stories(d, con) == 0
 
 
 def test_a_dark_first_frame_is_retaken(con: sqlite3.Connection) -> None:
-    shots: list[Image.Image] = [Image.new("RGB", (WIDTH, HEIGHT), (3, 3, 3)), _frame()]
-    d: FakeDevice = _home_device(lambda: shots.pop(0))
+    shots: list[Image.Image] = [Image.new("RGB", (WIDTH, HEIGHT), (3, 3, 3)), story_frame()]
+    d: FakeDevice = feed_device()
+    d.screenshot = lambda: shots.pop(0)
     assert stories.scrape_stories(d, con) == 1  # the fade-in frame alone would have been blank
     assert shots == []
 
@@ -183,7 +163,7 @@ def test_the_header_avatar_and_texts_are_painted_over_in_the_saved_frame(con: sq
 
     def with_header() -> Image.Image:
         img: Image.Image = Image.new("RGB", (WIDTH, HEIGHT), "gray")
-        img.paste(_frame().crop((0, 400, WIDTH, HEIGHT)), (0, 400))
+        img.paste(story_frame().crop((0, 400, WIDTH, HEIGHT)), (0, 400))
         box: tuple[int, int, int, int]
         for box in (avatar, name, age, reshared_avatar):
             ImageDraw.Draw(img).rectangle(box, fill="red")

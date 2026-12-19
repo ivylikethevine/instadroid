@@ -16,14 +16,12 @@
 set -euo pipefail
 
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-  sed -n '2,14s/^# \{0,1\}//p' "$0"
+  sed -n '2,/^set -/{/^set -/d;s/^# \{0,1\}//;p}' "$0"
   exit 0
 fi
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$root"
 # shellcheck source=system-docker.sh
-. scripts/system-docker.sh
+. "$(dirname "$0")/system-docker.sh"
 
 failures=0
 ok() { echo "OK    $*"; }
@@ -42,12 +40,13 @@ setting() {
   printf '%s\n' "${value:-$2}"
 }
 
-# One of the redroid service's keys in the resolved compose file, quotes stripped; empty when compose
-# can't resolve it. --no-env-resolution: a missing .env, which a check below reports, needn't stop this.
+# service_setting <service> <key>: that key of a service in the resolved compose file, quotes stripped;
+# empty when compose can't resolve it. --no-env-resolution: a missing .env, which a check below reports,
+# needn't stop this.
 compose_config="$(docker compose config --no-env-resolution 2>/dev/null || true)"
-redroid_setting() {
-  awk -v key="$1" '
-    /^  [^ ]/ { inside = ($0 == "  redroid:") }
+service_setting() {
+  awk -v service="  $1:" -v key="$2" '
+    /^  [^ ]/ { inside = ($0 == service) }
     inside && $1 == key ":" { gsub(/"/, "", $2); print $2; exit }
   ' <<<"$compose_config"
 }
@@ -61,9 +60,15 @@ aarch64 | arm64) warn "architecture $arch: not supported yet; the compose file's
 esac
 
 # --- Docker ---------------------------------------------------------------------------------------
+# The daemon's security options, empty when it can't be reached: system-docker.sh has asked the account's
+# daemon already, which is the one used unless that one is rootless.
+security="$docker_security"
+if [ "$docker_cmd" != docker ]; then
+  security="$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null || true)"
+fi
 if ! command -v docker >/dev/null 2>&1; then
   fail "docker not found"
-elif ! security="$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null)"; then
+elif [ -z "$security" ]; then
   fail "the Docker daemon isn't reachable (is it running, and is this user allowed to use it?)"
 else
   ok "Docker daemon reachable"
@@ -108,25 +113,25 @@ elif [ -n "$builtin" ]; then
   ok "one binder driver: the kernel's built-in $builtin"
 elif [ -n "$module" ]; then
   ok "one binder driver: $module"
-elif [ -z "$kconfig" ] && grep -qw binder /proc/filesystems; then
-  warn "binderfs is available, but without the kernel config (/proc/config.gz or /boot/config-$(uname -r))" \
-    "this can't tell how many binder drivers there are; make sure there is exactly one"
 elif [ -z "$kconfig" ]; then
-  warn "can't read the kernel config (/proc/config.gz or /boot/config-$(uname -r)) to tell which binder" \
-    "driver this kernel has; make sure there is exactly one"
+  binderfs=""
+  grep -qw binder /proc/filesystems && binderfs="binderfs is available, but "
+  warn "${binderfs}can't read the kernel config (/proc/config.gz or /boot/config-$(uname -r)) to tell how" \
+    "many binder drivers this kernel has; make sure there is exactly one"
 else
   fail "no binder driver: redroid can't boot without one (a kernel with CONFIG_ANDROID_BINDER_IPC=y," \
     "or the binder_linux module, never both; README.md, Kernel modules)"
 fi
 
 # --- memory, CPUs, disk ---------------------------------------------------------------------------
-redroid_bytes="$(redroid_setting mem_limit)"
-if [ -z "$redroid_bytes" ]; then
-  warn "docker compose config didn't give redroid's mem_limit; skipping the memory check"
+redroid_bytes="$(service_setting redroid mem_limit)"
+app_bytes="$(service_setting app mem_limit)"
+if [ -z "$redroid_bytes" ] || [ -z "$app_bytes" ]; then
+  warn "docker compose config didn't give redroid's and the app's mem_limit; skipping the memory check"
 else
-  # redroid's limit, the app's 256m, and 512MiB for the host itself
+  # redroid's limit, the app's, and 512MiB for the host itself
   redroid_mib=$((redroid_bytes / 1048576))
-  need=$((redroid_mib + 256 + 512))
+  need=$((redroid_mib + app_bytes / 1048576 + 512))
   total=$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)
   available=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo)
   if [ "$total" -lt "$need" ]; then
@@ -137,14 +142,15 @@ else
     ok "memory: ${available}MiB available, ${need}MiB needed"
   fi
 fi
-redroid_cpus="$(redroid_setting cpus)"
+redroid_cpus="$(service_setting redroid cpus)"
+app_cpus="$(service_setting app cpus)"
 cpus="$(nproc)"
-if [ -z "$redroid_cpus" ]; then
-  warn "docker compose config didn't give redroid's cpus; skipping the CPU check"
+if [ -z "$redroid_cpus" ] || [ -z "$app_cpus" ]; then
+  warn "docker compose config didn't give redroid's and the app's cpus; skipping the CPU check"
 elif awk -v have="$cpus" -v want="$redroid_cpus" 'BEGIN { exit !(have >= want + 2) }'; then
-  ok "CPUs: $cpus, for redroid's $redroid_cpus and the app's 1.5"
+  ok "CPUs: $cpus, for redroid's $redroid_cpus and the app's $app_cpus"
 else
-  warn "CPUs: $cpus, little room beside redroid's $redroid_cpus (REDROID_CPUS) and the app's 1.5"
+  warn "CPUs: $cpus, little room beside redroid's $redroid_cpus (REDROID_CPUS) and the app's $app_cpus"
 fi
 free_gib="$(df -Pk . | awk 'NR == 2 { print int($4 / 1048576) }')"
 if [ "$free_gib" -ge 10 ]; then
@@ -155,7 +161,7 @@ fi
 
 # --- ports ----------------------------------------------------------------------------------------
 feed_port="$(setting FEED_PORT 8000)"
-if [ "$(docker inspect -f '{{.State.Running}}' ig-redroid 2>/dev/null || true)" = "true" ]; then
+if service_running redroid; then
   ok "ports: the stack is already running; skipping"
 elif command -v ss >/dev/null 2>&1; then
   for port in 5555 "$feed_port"; do

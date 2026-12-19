@@ -65,6 +65,7 @@ class RunMetrics(TypedDict, total=False):
     share_complete: float
     mem_peak_mb: int | None
     oom_kills: int | None
+    transient: bool  # the error was one a short wait usually fixes (device.is_transient())
 
 
 class RunRow(device.DeviceSnapshot, RunMetrics):
@@ -141,6 +142,14 @@ def db_init() -> sqlite3.Connection:
     con.execute("CREATE INDEX IF NOT EXISTS posts_hash ON posts(hash)")
     con.execute("CREATE INDEX IF NOT EXISTS posts_alt_hash ON posts(alt_hash)")
     con.execute("CREATE INDEX IF NOT EXISTS posts_username_posted_at ON posts(username, posted_at)")
+    con.execute("CREATE INDEX IF NOT EXISTS posts_scraped_at ON posts(scraped_at)")  # alerts' newest post
+    # The feed server's sort key (feedserver/queries.py's SORT_AT, spelled the same so SQLite matches
+    # it): every feed and /browse page reads posts newest first, across accounts or within one.
+    con.execute("CREATE INDEX IF NOT EXISTS posts_sort_at ON posts(COALESCE(posted_at, scraped_at), id)")
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS posts_username_sort_at"
+        " ON posts(username, COALESCE(posted_at, scraped_at), id)"
+    )
     con.execute(
         # idx is 1-based: the cover image stays in posts.media_file as today, this only holds
         # additional carousel slides, so no data migration is needed for any existing post.
@@ -223,6 +232,19 @@ def db_init() -> sqlite3.Connection:
             PRIMARY KEY (old, new)
         )"""
     )
+    # The thumbnails reshare.py searches a story frame for, of each stored post's media file, read once:
+    # a media file never changes once stored. The images are NULL for one too featureless to place.
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS post_thumbnails (
+            file TEXT PRIMARY KEY,
+            coarse_width INTEGER NOT NULL,
+            coarse BLOB,
+            coarse_height INTEGER,
+            fine_width INTEGER NOT NULL,
+            fine BLOB,
+            fine_height INTEGER
+        )"""
+    )
     con.execute(
         """CREATE TABLE IF NOT EXISTS runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -247,6 +269,7 @@ def db_init() -> sqlite3.Connection:
                     "filtered_posts",
                     "mem_peak_mb",
                     "oom_kills",
+                    "transient",
                 ),
                 "INTEGER",
             ),
@@ -310,6 +333,12 @@ def record_run(
     con.commit()
 
 
+def last_run_transient(con: sqlite3.Connection) -> bool:
+    """Whether the latest run ended in an error a short wait usually fixes (a run recorded before the
+    runs table said so counts as not)."""
+    return bool(sqlrows.scalar_int(con.execute("SELECT transient FROM runs ORDER BY id DESC LIMIT 1")))
+
+
 def consecutive_failures(con: sqlite3.Connection) -> int:
     """How many of the most recent runs, counting back from the newest, ended in an error: what the
     poll loop's failure backoff (scrape.next_sleep_seconds()) is based on, read from the table so a
@@ -352,20 +381,27 @@ def version_pairs(con: sqlite3.Connection) -> list[VersionPair]:
 
 
 def check_selector_drift(
-    con: sqlite3.Connection, cards_per_screen: float, share_captioned: float, share_complete: float
+    con: sqlite3.Connection,
+    cards_per_screen: float,
+    share_captioned: float,
+    share_complete: float,
+    *,
+    baseline_runs: int,
+    min_runs: int,
+    threshold: float,
 ) -> str | None:
-    """Compare this run's parse yield against the rolling average of the last
-    SELECTOR_DRIFT_BASELINE_RUNS successful runs; returns a warning string if any metric falls
-    below SELECTOR_DRIFT_THRESHOLD of its baseline, else None. Requires at least
-    SELECTOR_DRIFT_MIN_RUNS prior runs with a nonzero baseline for a given metric before judging
-    it, so a fresh DB or a quiet account can't false-positive on its first few runs."""
-    if not config.SELECTOR_DRIFT_BASELINE_RUNS:
+    """Compare this run's parse yield against the rolling average of the last `baseline_runs`
+    successful runs (0 turns the check off); returns a warning string if any metric falls below
+    `threshold` of its baseline, else None. Requires at least `min_runs` prior runs with a nonzero
+    baseline for a given metric before judging it, so a fresh DB or a quiet account can't
+    false-positive on its first few runs. The poll loop passes config's SELECTOR_DRIFT_* settings."""
+    if not baseline_runs:
         return None
     rows: list[sqlite3.Row] = sqlrows.fetch_all(
         con.execute(
             "SELECT cards_per_screen, share_captioned, share_complete FROM runs"
             " WHERE error IS NULL AND cards_per_screen IS NOT NULL ORDER BY id DESC LIMIT ?",
-            (config.SELECTOR_DRIFT_BASELINE_RUNS,),
+            (baseline_runs,),
         )
     )
     dropped: list[str] = []
@@ -379,10 +415,10 @@ def check_selector_drift(
     ):
         v: float | None
         baseline_vals: list[float] = [v for r in rows if (v := sqlrows.cell_float(r, key)) is not None]
-        if len(baseline_vals) < config.SELECTOR_DRIFT_MIN_RUNS:
+        if len(baseline_vals) < min_runs:
             continue
         baseline: float = sum(baseline_vals) / len(baseline_vals)
-        if baseline > 0 and current < baseline * config.SELECTOR_DRIFT_THRESHOLD:
+        if baseline > 0 and current < baseline * threshold:
             dropped.append(f"{label} {current:.2f} vs {baseline:.2f} baseline ({len(baseline_vals)} runs)")
     return "selector drift? " + "; ".join(dropped) if dropped else None
 
@@ -513,7 +549,6 @@ def rename_account(con: sqlite3.Connection, old: str, new: str) -> int:
         sqlrows.cell_str(old_row, "account_id") if old_row else None
     )
     avatar_file: str | None = (sqlrows.cell_str(new_row, "avatar_file") if new_row else None) or old_avatar
-    dropped_avatar: str | None = old_avatar if old_row and old_avatar != avatar_file else None
     con.execute(
         "INSERT INTO accounts (username, account_id, avatar_file) VALUES (?,?,?)"
         " ON CONFLICT(username) DO UPDATE SET account_id=excluded.account_id,"
@@ -526,8 +561,7 @@ def rename_account(con: sqlite3.Connection, old: str, new: str) -> int:
     con.execute("UPDATE OR IGNORE following SET username=? WHERE username=?", (new, old))
     con.execute("DELETE FROM following WHERE username=?", (old,))
     con.execute("DELETE FROM rename_candidates WHERE old IN (?, ?) OR new IN (?, ?)", (old, new, old, new))
-    con.commit()
-    retention.discard_media(dropped_avatar)
+    con.commit()  # the avatar no row names any more goes in the next orphan sweep
     return moved
 
 
@@ -581,78 +615,93 @@ def confirmed_renames(con: sqlite3.Connection) -> list[tuple[str, str]]:
     ]
 
 
-def _safe_parse_posted_at(
-    posted_date: str | None, scraped_at_iso: sqlrows.SqlValue
-) -> tuple[datetime | None, int | None]:
-    """parsing.parse_posted_at(), tolerant of a malformed/legacy scraped_at that fromisoformat rejects.
-    Returns (None, None) instead of raising, so one corrupt row can't abort the whole migration."""
-    now: datetime | None = parse_iso(scraped_at_iso)
-    return (now and posted_date and parsing.parse_posted_at(posted_date, now)) or (None, None)
+def _posted_at(posted_date: str | None, scraped_at: sqlrows.SqlValue) -> tuple[datetime | None, int | None]:
+    """When a stored post was posted, read from its posted_date as of its scraped_at: (None, None) for a
+    malformed or legacy scraped_at too, so one corrupt row can't abort a whole migration."""
+    return parsing.posted_at_or_none(posted_date, parse_iso(scraped_at))
 
 
-def _migrate_dedupe(con: sqlite3.Connection) -> None:
+def _each_row(
+    con: sqlite3.Connection,
+    sql: str,
+    skipped: str,
+    fn: Callable[[sqlite3.Row], bool],
+    rollback: bool = False,
+) -> int:
+    """Run a migration's `fn` on every row `sql` selects, and count the rows it returns True for. A row it
+    raises on is logged ("WARN: <skipped> <the row's first column>: <error>") and skipped, its changes
+    rolled back when `rollback`, so a single corrupt row can't block every later start."""
+    done: int = 0
+    r: sqlite3.Row
+    for r in sqlrows.fetch_all(con.execute(sql)):
+        try:
+            done += fn(r)
+        except Exception as e:
+            if rollback:
+                con.rollback()
+            log(f"WARN: {skipped} {sqlrows.cell(r, 0)!r}:", repr(e))
+    return done
+
+
+def migrate_dedupe(con: sqlite3.Connection) -> None:
     """Migration 1: backfill posted_at for rows written before that column existed, then merge any
     rows parsing.same_post() considers duplicates — the bug that let a card get stored twice when its caption
-    hadn't rendered on the first pass. Uses the same merge path as a live scrape. A single corrupt
-    row is skipped rather than turned into a permanent boot loop."""
+    hadn't rendered on the first pass. Uses the same merge path as a live scrape."""
     log("running one-time dedupe migration")
-    r: sqlite3.Row | None  # a posts row; None once fetch_one() finds it merged away
+    r: sqlite3.Row
     for r in sqlrows.fetch_all(
         con.execute("SELECT id, posted_date, scraped_at FROM posts WHERE posted_at IS NULL")
     ):
-        posted_at: datetime | None
-        _: int | None
-        posted_at, _ = _safe_parse_posted_at(
+        posted_at: datetime | None = _posted_at(
             sqlrows.cell_str(r, "posted_date"), sqlrows.cell(r, "scraped_at")
-        )
+        )[0]
         if posted_at:
             con.execute(
                 "UPDATE posts SET posted_at=? WHERE id=?", (posted_at.isoformat(), sqlrows.cell(r, "id"))
             )
     con.commit()
-    merged: int = 0
-    id_row: sqlite3.Row
-    for id_row in sqlrows.fetch_all(con.execute("SELECT id FROM posts ORDER BY scraped_at")):
-        rid: sqlrows.SqlValue = sqlrows.cell(id_row, 0)
-        r = sqlrows.fetch_one(con.execute("SELECT * FROM posts WHERE id=?", (rid,)))
+
+    def merge(id_row: sqlite3.Row) -> bool:
+        r: sqlite3.Row | None = sqlrows.fetch_one(
+            con.execute("SELECT * FROM posts WHERE id=?", (sqlrows.cell(id_row, 0),))
+        )
         if r is None:
-            continue  # already merged away as another row's duplicate
-        try:
-            post: StoredPost = stored_post(r)
-            precision: int | None
-            posted_at, precision = _safe_parse_posted_at(post["posted_date"], sqlrows.cell(r, "scraped_at"))
-            dup: sqlite3.Row | None = find_duplicate(
-                con, post["username"], posted_at, precision, post["caption"], exclude_id=post["id"]
-            )
-            if not dup:
-                continue
-            row: StoredPost
-            media_to_drop: str | None
-            row, media_to_drop = merged_fields(dup, post, datetime.now(UTC))
-            retention.discard_media(media_to_drop)
-            if row["id"] != post["id"]:
-                con.execute("DELETE FROM posts WHERE id=?", (post["id"],))
-            write_merged(con, sqlrows.must_str(dup, "id"), row)
-            merged += 1
-        except Exception as e:  # a single corrupt/unexpected row must not block every future start
-            log(f"WARN: dedupe migration skipped row {rid!r}:", repr(e))
+            return False  # already merged away as another row's duplicate
+        post: StoredPost = stored_post(r)
+        posted_at: datetime | None
+        precision: int | None
+        posted_at, precision = _posted_at(post["posted_date"], sqlrows.cell(r, "scraped_at"))
+        dup: sqlite3.Row | None = find_duplicate(
+            con, post["username"], posted_at, precision, post["caption"], exclude_id=post["id"]
+        )
+        if not dup:
+            return False
+        row: StoredPost
+        row, _ = merged_fields(dup, post, datetime.now(UTC))  # the crop it drops goes in the orphan sweep
+        if row["id"] != post["id"]:
+            con.execute("DELETE FROM posts WHERE id=?", (post["id"],))
+        write_merged(con, sqlrows.must_str(dup, "id"), row)
+        return True
+
+    merged: int = _each_row(
+        con, "SELECT id FROM posts ORDER BY scraped_at", "dedupe migration skipped row", merge
+    )
     log(f"dedupe migration: merged {merged} duplicate row(s)")
 
 
-def _migrate_accounts(con: sqlite3.Connection) -> None:
+def migrate_accounts(con: sqlite3.Connection) -> None:
     """Migration 2: give every username already in posts an accounts row, so avatar capture and
     rename_account() have something to attach to for accounts seen before that table existed."""
     log("running one-time accounts backfill")
-    username_row: sqlite3.Row
-    for username_row in sqlrows.fetch_all(con.execute("SELECT DISTINCT username FROM posts")):
-        username: sqlrows.SqlValue = sqlrows.cell(username_row, 0)
-        try:
-            con.execute("INSERT OR IGNORE INTO accounts (username) VALUES (?)", (username,))
-        except Exception as e:  # a single bad username must not block every future start
-            log(f"WARN: accounts backfill skipped {username!r}:", repr(e))
+
+    def add(r: sqlite3.Row) -> bool:
+        con.execute("INSERT OR IGNORE INTO accounts (username) VALUES (?)", (sqlrows.cell(r, 0),))
+        return True
+
+    _each_row(con, "SELECT DISTINCT username FROM posts", "accounts backfill skipped", add)
 
 
-def _migrate_story_retention(con: sqlite3.Connection) -> None:
+def migrate_story_retention(con: sqlite3.Connection) -> None:
     """Migration 3: drop stories.expires_at now that stories share RETAIN_DAYS with posts."""
     if "expires_at" in sqlrows.column_names(con, "stories"):
         log("running one-time story-retention migration")
@@ -660,14 +709,14 @@ def _migrate_story_retention(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE stories DROP COLUMN expires_at")
 
 
-def _migrate_drop_media_post_index(con: sqlite3.Connection) -> None:
+def migrate_drop_media_post_index(con: sqlite3.Connection) -> None:
     """Migration 4: drop the media_post index, which duplicated the leftmost column of media's primary
     key (post_id, idx) and so only cost writes."""
     con.execute("DROP INDEX IF EXISTS media_post")
 
 
-def _migrate_rehash(con: sqlite3.Connection) -> None:
-    """Recompute posts.hash after parsing._post_key() changed (2026-09-16: the caption's first 40
+def migrate_rehash(con: sqlite3.Connection) -> None:
+    """Recompute posts.hash after parsing.post_id()'s key changed (2026-09-16: the caption's first 40
     characters instead of 200, so a truncated and an expanded caption hash alike). The stored caption
     is what the card's caption or, failing that, its media description was, so the same rule
     (parsing.caption_key() / parsing.alt_key()) reproduces the key; without this every stored post
@@ -695,11 +744,12 @@ def _stored_caption_hash(username: str, caption: str | None) -> str:
     """parsing.post_id() of a stored post, from its stored caption: what the card's caption or,
     failing that, its media description was."""
     text: str = caption or ""
-    key: str = parsing.alt_key(text) if parsing.is_weak_caption(text) else parsing.caption_key(text)
-    return common.digest(f"{username}|{key}")
+    return parsing.keyed_id(
+        username, parsing.alt_key(text) if parsing.is_weak_caption(text) else parsing.caption_key(text)
+    )
 
 
-def _migrate_alt_hash(con: sqlite3.Connection) -> None:
+def migrate_alt_hash(con: sqlite3.Connection) -> None:
     """Fill posts.alt_hash where it can be worked out: the stored caption is the expanded one, so a
     row whose hash isn't that caption's was last seen collapsed, and the expanded key is its other
     form. A row stored under the expanded key gets its collapsed one the next time it's on screen."""
@@ -720,50 +770,44 @@ def _migrate_alt_hash(con: sqlite3.Connection) -> None:
     log(f"alt-hash migration: filled {filled} row(s)")
 
 
-def _migrate_merge_twins(con: sqlite3.Connection) -> None:
+def migrate_merge_twins(con: sqlite3.Connection) -> None:
     """Merge a row stored with neither a date nor a permalink into the row that holds the same
     account's same caption: the second capture of a post whose caption had just been expanded, taken
     after its header scrolled off. The other row wins, as in a live merge; the twin's extra slides
     follow its cover, kept if that's adopted and discarded otherwise."""
     log("running one-time twin-merge migration")
-    merged: int = 0
-    id_row: sqlite3.Row
-    for id_row in sqlrows.fetch_all(
-        con.execute("SELECT id FROM posts WHERE url IS NULL AND posted_at IS NULL ORDER BY scraped_at")
-    ):
-        rid: sqlrows.SqlValue = sqlrows.cell(id_row, 0)
-        try:
-            # Read now, not with the ids: an earlier merge may have changed this row.
-            r: sqlite3.Row | None = sqlrows.fetch_one(con.execute("SELECT * FROM posts WHERE id=?", (rid,)))
-            twin: StoredPost | None = stored_post(r) if r else None
-            dup: sqlite3.Row | None = (
-                find_duplicate(con, twin["username"], None, None, twin["caption"], exclude_id=twin["id"])
-                if twin
-                else None
-            )
-            if not twin or not dup:
-                continue
-            keeper: str = sqlrows.must_str(dup, "id")
-            row: StoredPost
-            media_to_drop: str | None
-            row, media_to_drop = merged_fields(dup, twin, datetime.now(UTC))
-            if twin["media_file"] and row["media_file"] == twin["media_file"]:
-                con.execute("UPDATE OR IGNORE media SET post_id=? WHERE post_id=?", (keeper, twin["id"]))
-            slides: list[str] = [
-                sqlrows.must_str(m, 0)
-                for m in sqlrows.fetch_all(
-                    con.execute("SELECT file FROM media WHERE post_id=?", (twin["id"],))
-                )
-            ]
-            con.execute("DELETE FROM media WHERE post_id=?", (twin["id"],))
-            con.execute("DELETE FROM posts WHERE id=?", (twin["id"],))
-            write_merged(con, keeper, row)
-            con.commit()
-            retention.discard_media(media_to_drop, *slides)
-            merged += 1
-        except Exception as e:  # a single corrupt/unexpected row must not block every future start
-            con.rollback()
-            log(f"WARN: twin-merge migration skipped row {rid!r}:", repr(e))
+
+    def merge(id_row: sqlite3.Row) -> bool:
+        # Read now, not with the ids: an earlier merge may have changed this row.
+        r: sqlite3.Row | None = sqlrows.fetch_one(
+            con.execute("SELECT * FROM posts WHERE id=?", (sqlrows.cell(id_row, 0),))
+        )
+        twin: StoredPost | None = stored_post(r) if r else None
+        dup: sqlite3.Row | None = (
+            find_duplicate(con, twin["username"], None, None, twin["caption"], exclude_id=twin["id"])
+            if twin
+            else None
+        )
+        if not twin or not dup:
+            return False
+        keeper: str = sqlrows.must_str(dup, "id")
+        row: StoredPost
+        row, _ = merged_fields(dup, twin, datetime.now(UTC))
+        if twin["media_file"] and row["media_file"] == twin["media_file"]:
+            con.execute("UPDATE OR IGNORE media SET post_id=? WHERE post_id=?", (keeper, twin["id"]))
+        con.execute("DELETE FROM media WHERE post_id=?", (twin["id"],))
+        con.execute("DELETE FROM posts WHERE id=?", (twin["id"],))
+        write_merged(con, keeper, row)
+        con.commit()  # the crops no row names any more go in the next orphan sweep
+        return True
+
+    merged: int = _each_row(
+        con,
+        "SELECT id FROM posts WHERE url IS NULL AND posted_at IS NULL ORDER BY scraped_at",
+        "twin-merge migration skipped row",
+        merge,
+        rollback=True,
+    )
     log(f"twin-merge migration: merged {merged} twin row(s)")
 
 
@@ -780,7 +824,7 @@ _FTS_ADD: str = """
             SELECT fts_id, NEW.caption FROM posts_fts_ids WHERE post_id = NEW.id;"""
 
 
-def _migrate_search_index(con: sqlite3.Connection) -> None:
+def migrate_search_index(con: sqlite3.Connection) -> None:
     """Add the caption search index, kept in step by triggers, and fill it from the stored posts.
 
     It's keyed through posts_fts_ids because posts has no INTEGER PRIMARY KEY: VACUUM and INSERT OR
@@ -811,7 +855,7 @@ def _migrate_search_index(con: sqlite3.Connection) -> None:
     )
 
 
-def _migrate_story_search(con: sqlite3.Connection) -> None:
+def migrate_story_search(con: sqlite3.Connection) -> None:
     """Add the story text search index, kept in step by triggers. A story's id is its only key, so it is
     an UNINDEXED column here; the few stories RETAIN_DAYS keeps make deleting by it cheap."""
     con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS stories_fts USING fts5(text, story_id UNINDEXED)")
@@ -826,22 +870,22 @@ def _migrate_story_search(con: sqlite3.Connection) -> None:
     con.execute("INSERT INTO stories_fts (text, story_id) SELECT text, id FROM stories WHERE text <> ''")
 
 
-def _migrate_updated_at(con: sqlite3.Connection) -> None:
+def migrate_updated_at(con: sqlite3.Connection) -> None:
     """Give rows from before posts.updated_at existed the time they were first seen."""
     con.execute("UPDATE posts SET updated_at = scraped_at WHERE updated_at IS NULL")
 
 
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
-    _migrate_dedupe,
-    _migrate_accounts,
-    _migrate_story_retention,
-    _migrate_drop_media_post_index,
-    _migrate_rehash,
-    _migrate_alt_hash,
-    _migrate_merge_twins,
-    _migrate_search_index,
-    _migrate_updated_at,
-    _migrate_story_search,
+    migrate_dedupe,
+    migrate_accounts,
+    migrate_story_retention,
+    migrate_drop_media_post_index,
+    migrate_rehash,
+    migrate_alt_hash,
+    migrate_merge_twins,
+    migrate_search_index,
+    migrate_updated_at,
+    migrate_story_search,
 )
 
 
@@ -856,17 +900,19 @@ def _find_same_caption(
     if parsing.is_weak_caption(caption) or len(shown) < parsing.CAPTION_KEY_CHARS:
         return None
     since: str = retention.retain_cutoff()
-    r: sqlite3.Row
-    for r in sqlrows.fetch_all(
-        con.execute(
-            "SELECT * FROM posts WHERE username=? AND scraped_at >= ? ORDER BY url IS NULL, scraped_at",
-            (username, since),
-        )
-    ):
-        if exclude_id and sqlrows.cell(r, "id") == exclude_id:
+    want: str = shown[: parsing.CAPTION_MATCH_CHARS]
+    # Only the id and caption of each candidate, a row at a time; the whole row for the match alone.
+    cur: sqlite3.Cursor = con.execute(
+        "SELECT id, caption FROM posts WHERE username=? AND scraped_at >= ? ORDER BY url IS NULL, scraped_at",
+        (username, since),
+    )
+    r: sqlite3.Row | None
+    while (r := sqlrows.fetch_one(cur)) is not None:
+        rid: sqlrows.SqlValue = sqlrows.cell(r, "id")
+        if exclude_id and rid == exclude_id:
             continue
-        if parsing.flat_caption(sqlrows.cell_str(r, "caption"))[:200] == shown[:200]:
-            return r
+        if parsing.flat_caption(sqlrows.cell_str(r, "caption"))[: parsing.CAPTION_MATCH_CHARS] == want:
+            return sqlrows.fetch_one(con.execute("SELECT * FROM posts WHERE id=?", (rid,)))
     return None
 
 
@@ -964,5 +1010,6 @@ def insert_row(con: sqlite3.Connection, table: str, row: StoredPost | RunRow, re
     """INSERT one {column: value} row. Table and column names come from code, never from input."""
     verb: str = "INSERT OR REPLACE" if replace else "INSERT"
     con.execute(
-        f"{verb} INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values())
+        f"{verb} INTO {table} ({', '.join(row)}) VALUES ({sqlrows.placeholders(len(row))})",
+        tuple(row.values()),
     )

@@ -30,7 +30,6 @@ Everything a baseline produces goes to local/data/debug/profile-dev/<major>/, ne
 """
 
 import argparse
-import inspect
 import io
 import re
 import sqlite3
@@ -44,14 +43,16 @@ from pathlib import Path
 
 import igprofiles
 from igprofiles import BaseProfile, screens, version_key
+from igprofiles.base import build_major
 from instadroid import diagnostics, parsing, versioning
 from shared import sqlrows
 from shared.errors import short_error
 
 from devtools import ROOT, promote_dump
 
-PROFILES_DIR: Path = igprofiles.ROOT
-DEV_DIR: Path = ROOT / "local" / "data" / "debug" / "profile-dev"  # /debug/profile-dev in the container
+DEV_SUBDIR: str = (
+    "local/data/debug/profile-dev"  # under the repository root; /debug/profile-dev in the container
+)
 CONTAINER_DEV_DIR: str = "/debug/profile-dev"
 # Screens whose dumps the parsers read, so a fixture of them checks parse output, not just selectors.
 PARSED_SCREENS: tuple[str, str, str] = ("feed", "home_feed", "following_list")
@@ -86,7 +87,7 @@ def covering_profile(build: str, below_floor: bool = False) -> BaseProfile:
     scraper itself treats it; that's for evaluating whether the floor could move, and only baseline
     and check accept it."""
     major: int = parse_version(build, below_floor)
-    name: str | None = igprofiles.covering(major) or (igprofiles.available()[0] if below_floor else None)
+    name: str | None = igprofiles.covering(major, clamp=below_floor)
     if name is None:
         raise ValueError(f"no profile covers Instagram {major}: the oldest is {igprofiles.available()[0]}")
     return igprofiles.load(name)
@@ -128,21 +129,22 @@ SELECTORS: Selectors = {{**SELECTORS_{parent_major}}}
     return {"__init__.py": init, "selectors.py": selectors}
 
 
-def fork(build: str, root: Path = PROFILES_DIR, today: date | None = None) -> Path:
-    """Create igprofiles/v<major>/ for `build`, subclassing the profile that covers it now. Only for a
-    build whose `check` found drift. Refuses when that profile has already validated builds at or above
-    this major: the fork would take them over without anyone checking they still work."""
+def fork(build: str, root: Path | None = None, today: date | None = None) -> Path:
+    """Create igprofiles/v<major>/ (in `root`, default where igprofiles puts a new profile) for `build`,
+    subclassing the profile that covers it now. Only for a build whose `check` found drift. Refuses when
+    that profile has already validated builds at or above this major: the fork would take them over without
+    anyone checking they still work."""
     major: int = parse_version(build)
     parent: BaseProfile = covering_profile(build)
     if parent.major == major:
         raise ValueError(f"{parent.name} already exists; change it directly")
     later: list[str]
-    if later := [b for b in parent.own_validated if (igprofiles.major_of(b) or 0) >= major]:
+    if later := [b for b in parent.validated if build_major(b) >= major]:
         raise ValueError(
             f"{parent.name} has validated builds at or above {major} ({', '.join(later)}), which a v{major} fork"
             f" would take over. If {major} really differs from them, the change point is later: see docs/PROFILES.md"
         )
-    target: Path = root / f"v{major}"
+    target: Path = root / f"v{major}" if root else igprofiles.profile_dir(f"v{major}")
     if target.exists():
         raise ValueError(f"{target} already exists")
     target.mkdir(parents=True)
@@ -153,24 +155,12 @@ def fork(build: str, root: Path = PROFILES_DIR, today: date | None = None) -> Pa
     return target
 
 
-def parent_of(profile: BaseProfile) -> BaseProfile | None:
-    """The profile this one subclasses (v424 for a v447 forked from it), or None for the root profile."""
-    parent: type[BaseProfile] | None = next(
-        (
-            cls
-            for cls in inspect.getmro(type(profile))[1:]
-            if cls is not BaseProfile and issubclass(cls, BaseProfile) and "major" in vars(cls)
-        ),
-        None,
-    )
-    return parent() if parent is not None else None
-
-
 # --- baseline --------------------------------------------------------------------------------------
 
 
-def dev_dir(build: str, root: Path = DEV_DIR) -> Path:
-    return root / str(parse_version(build, below_floor=True))
+def dev_dir(build: str) -> Path:
+    """Where profile development keeps `build`'s baseline: its dumps, database and log."""
+    return ROOT / DEV_SUBDIR / str(parse_version(build, below_floor=True))
 
 
 def baseline_env(
@@ -195,16 +185,17 @@ def baseline_env(
 
 
 DOCKER: tuple[str, ...] = ("docker",)
-# For a host where `docker` reaches a rootless daemon: the system's, without the variables that point
-# the client at the account's own, whatever sudo keeps.
-SUDO_DOCKER: tuple[str, ...] = ("sudo", "env", "-u", "DOCKER_HOST", "-u", "DOCKER_CONTEXT", "docker")
+# Decides, for the host scripts too, which daemon redroid runs under (docker_command()).
+SYSTEM_DOCKER: Path = ROOT / "scripts" / "system-docker.sh"
 
 
 def compose_run(
-    args: Sequence[str], env: dict[str, str], root: Path = ROOT, docker: Sequence[str] = DOCKER
+    args: Sequence[str], env: dict[str, str], root: Path | None = None, docker: Sequence[str] = DOCKER
 ) -> list[str]:
-    """`docker compose run` for the app service with this working tree's app/ mounted over the image's,
-    so the profile being developed (and any selector edit) is what runs, without a rebuild."""
+    """`docker compose run` for the app service with this working tree's app/ (`root`, default the
+    repository's) mounted over the image's, so the profile being developed (and any selector edit) is what
+    runs, without a rebuild."""
+    root = root or ROOT
     cmd: list[str] = [*docker, "compose", "--project-directory", str(root), "run", "--rm", "--no-deps"]
     cmd += ["-v", f"{root / 'app'}:/app:ro"]
     key: str
@@ -293,9 +284,9 @@ def _output(cmd: Sequence[str]) -> str:
 
 def docker_command() -> tuple[str, ...]:
     """`docker`, or the system's daemon through sudo where `docker` reaches a rootless one, which can't
-    run redroid. A host whose Docker runs as root gets no sudo."""
-    security: str = _output([*DOCKER, "info", "--format", "{{json .SecurityOptions}}"])
-    return SUDO_DOCKER if "name=rootless" in security else DOCKER
+    run redroid, as scripts/system-docker.sh decides it for the host scripts. A host whose Docker runs as
+    root gets no sudo."""
+    return tuple(_output(["bash", str(SYSTEM_DOCKER), "--print"]).split()) or DOCKER
 
 
 def read_host_state() -> HostState:
@@ -356,10 +347,7 @@ def baseline(
     state: HostState = read_host_state()
     problems: list[str]
     if problems := preflight_problems(state):
-        print("Not starting the baseline run:")
-        p: str
-        for p in problems:
-            print("  -", p)
+        print("Not starting the baseline run:", *problems, sep="\n  - ")
         return 1
     out: Path = dev_dir(build)
     steps: str = (
@@ -420,7 +408,7 @@ class DumpReport:
     check: screens.ScreenCheck
     parsed: str  # what the parsers find under the profile, "" for a screen they don't read
     parsed_parent: str  # the same under the parent profile, when it differs
-    items: int = 0  # posts + story tray items + following rows parsed under the profile
+    items: int  # posts + story tray items + following rows parsed under the profile
 
 
 @dataclass
@@ -431,8 +419,8 @@ class RunSummary:
     new_posts: int
     new_stories: int
     mem_peak_mb: int | None
-    redroid_image: str | None = None
-    android_release: str | None = None
+    redroid_image: str | None
+    android_release: str | None
 
 
 def captured_dumps(dumps: Path) -> list[tuple[Path, str, bool]]:
@@ -452,17 +440,13 @@ def _parse(xml: str, screen: str) -> tuple[str, int]:
     if screen not in PARSED_SCREENS:
         return "", 0
     found: parsing.ScreenParse = parsing.parse_screen(xml)
-    posts: list[parsing.ParsedPost] = found["posts"]
-    summary: str = (
-        f"{len(posts)} post(s) ({sum(bool(p['caption']) for p in posts)} captioned,"
-        f" {sum(bool(p['complete']) for p in posts)} complete), {len(found['story_tray'])} story tray item(s),"
-        f" {len(found['following_list'])} following row(s)"
+    return promote_dump.summary(found), len(found["posts"]) + len(found["story_tray"]) + len(
+        found["following_list"]
     )
-    return summary, len(posts) + len(found["story_tray"]) + len(found["following_list"])
 
 
 def check_dumps(profile: BaseProfile, dumps: Path) -> list[DumpReport]:
-    parent: BaseProfile | None = parent_of(profile)
+    parent: BaseProfile | None = profile.parent
     reports: list[DumpReport] = []
     parsed: str
     items: int
@@ -519,7 +503,7 @@ def run_summary(db_path: Path) -> RunSummary | None:
 
 
 def render_report(build: str, profile: BaseProfile, reports: list[DumpReport], run: RunSummary | None) -> str:
-    parent: BaseProfile | None = parent_of(profile)
+    parent: BaseProfile | None = profile.parent
     lines: list[str] = [
         f"# Instagram {build} check (profile {profile.name}{', parent ' + parent.name if parent else ''})",
         "",
@@ -688,18 +672,17 @@ def add_validated(init: Path, build: str) -> None:
 
 def validate(build: str) -> int:
     profile: BaseProfile = covering_profile(build)
-    if build in profile.own_validated:
+    if build in profile.validated:
         print(f"Instagram {build} is already validated with {profile.name}")
         return 0
     run: RunSummary | None = run_summary(dev_dir(build) / "posts.sqlite")
     problems: list[str]
     if problems := validation_problems(profile, build, run):
-        print(f"Instagram {build} can't be marked validated with {profile.name} yet:")
-        p: str
-        for p in problems:
-            print("  -", p)
+        print(
+            f"Instagram {build} can't be marked validated with {profile.name} yet:", *problems, sep="\n  - "
+        )
         return 1
-    add_validated(PROFILES_DIR / profile.name / "__init__.py", build)
+    add_validated(igprofiles.profile_dir(profile.name) / "__init__.py", build)
     assert run is not None
     print(f"added {build} to {profile.name}'s validated builds. Still by hand:")
     print("  - add a row to docs/COMPATIBILITY.md and a run log entry to docs/RUNS.md:")
@@ -743,18 +726,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             help="allow a build older than every profile, run under the lowest (evaluating the floor)",
         )
 
-    def run_options(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--scrolls", type=int, default=DEFAULT_SCROLLS, help="MAX_SCROLLS for the run")
-        p.add_argument("--stories", type=int, default=DEFAULT_STORIES, help="MAX_STORIES_PER_RUN for the run")
-        p.add_argument("--following", action="store_true", help="also visit the Following list")
-        p.add_argument("--yes", action="store_true", help="don't ask before driving the device")
-
     p: argparse.ArgumentParser = sub.add_parser(
         "baseline", help="install the build, capped run, capture screens"
     )
     p.add_argument("build")
     p.add_argument("--no-install", action="store_true", help="the build is already installed")
-    run_options(p)
+    p.add_argument("--scrolls", type=int, default=DEFAULT_SCROLLS, help="MAX_SCROLLS for the run")
+    p.add_argument("--stories", type=int, default=DEFAULT_STORIES, help="MAX_STORIES_PER_RUN for the run")
+    p.add_argument("--following", action="store_true", help="also visit the Following list")
+    p.add_argument("--yes", action="store_true", help="don't ask before driving the device")
     floor_option(p)
     p = sub.add_parser("check", help="report selector keys per captured screen")
     p.add_argument("build")

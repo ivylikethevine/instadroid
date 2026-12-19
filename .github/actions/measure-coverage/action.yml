@@ -1,10 +1,10 @@
 name: Measure coverage
 # ci.yml's test command (scripts/check.sh test, floor included), plus what the badges and a reader of a
-# gap need from it: coverage-badge/ (.github/scripts/coverage_badges.sh) and coverage-html/, both written
-# from whatever the suite managed to measure, even when a test or the floor failed. A failed run is never
-# the one the badges are taken from, though coverage.yml's pull request comment shows its figures. Run from
-# the repository root in the dev environment.
-description: Run the test suite with coverage, and write the badge endpoints and the HTML report
+# gap need from it, uploaded as artifacts: coverage-badge (.github/scripts/coverage_badges.sh) and
+# coverage-html, both written from whatever the suite managed to measure, even when a test or the floor
+# failed. A failed run is never the one the badges are taken from, though coverage.yml's pull request
+# comment shows its figures. Run from the repository root in the dev environment (./.github/actions/dev-env).
+description: Run the test suite with coverage, and upload the badge endpoints and the HTML report
 
 runs:
   using: composite
@@ -19,3 +19,14 @@ runs:
       if: ${{ !cancelled() && hashFiles('local/.coverage') != '' }}
       shell: bash
       run: python -m coverage html --directory coverage-html
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: ${{ !cancelled() && hashFiles('coverage-badge/coverage.json') != '' }}
+      with:
+        name: coverage-badge
+        path: coverage-badge
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: ${{ !cancelled() && hashFiles('coverage-html/index.html') != '' }}
+      with:
+        name: coverage-html
+        path: coverage-html
+        retention-days: 90

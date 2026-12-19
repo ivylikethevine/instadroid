@@ -19,8 +19,9 @@ if [ "${1:-}" = "--check" ]; then
   check=true
   shift
 fi
-image="${1:?usage: $0 [--check] <redroid image> <marker file>}"
-marker="${2:?usage: $0 [--check] <redroid image> <marker file>}"
+usage="usage: $0 [--check] <redroid image> <marker file>"
+image="${1:?$usage}"
+marker="${2:?$usage}"
 
 # The Android major version in a redroid tag: "erstt/redroid:13.0.0_ndk_ChromeOS" -> 13,
 # "abing7k/redroid:a11_ndk_amd" -> 11. Empty when the tag doesn't say.
