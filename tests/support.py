@@ -1,11 +1,13 @@
 """Typed reads of what the tests get back, JSON bodies and SQLite rows (json.loads and sqlite3 both hand
 back Any; the row reads build on shared.sqlrows), database seeding, scripted replies for the fakes, fake
-urlopen() and subprocess.run(), running scraper.py's command line, and the root profile with its feed fixture,
-shared across test modules."""
+urlopen() and subprocess.run(), stand-in commands on PATH and shell scripts run by bash, files aged on disk,
+running scraper.py's command line, and the root profile with its feed fixture, shared across test modules."""
 
+import os
 import sqlite3
 import subprocess
 import sys
+import time
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -18,7 +20,7 @@ import pytest
 import scraper
 from httpx2 import Response
 from igprofiles import BaseProfile
-from instadroid import config, db
+from instadroid import config, db, diagnostics
 from shared import sqlrows
 from shared.jsonvalues import JSON as Json
 from shared.jsonvalues import loads
@@ -26,6 +28,51 @@ from shared.sqlrows import SqlValue
 
 V424: BaseProfile = igprofiles.load("v424")
 FEED_445: Path = igprofiles.fixture("v424", "feed_445.xml")
+FEED_445_XML: str = FEED_445.read_text()
+
+
+def stub_commands(folder: Path, scripts: dict[str, str]) -> Path:
+    """Stand-in executables, each script written into `folder` (made if missing) and made runnable; put the
+    folder first on PATH to use them."""
+    folder.mkdir(parents=True, exist_ok=True)
+    name: str
+    body: str
+    for name, body in scripts.items():
+        path: Path = folder / name
+        path.write_text(body)
+        path.chmod(0o755)
+    return folder
+
+
+def path_first(folder: Path) -> dict[str, str]:
+    """The environment with `folder` first on PATH."""
+    return {**os.environ, "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}
+
+
+def source_and_run(script: Path, snippet: str, env: dict[str, str] | None = None) -> list[str]:
+    """Source `script` in bash (strict mode), run `snippet` after it, and give the lines it printed."""
+    done: subprocess.CompletedProcess[str] = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", f'. "{script}"\n{snippet}'],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    return done.stdout.splitlines()
+
+
+def backdate(path: Path, days: float) -> Path:
+    """Set `path`'s modification time `days` ago."""
+    at: float = time.time() - days * 86400
+    os.utime(path, (at, at))
+    return path
+
+
+def dump_stems(directory: Path) -> list[str]:
+    """The names of the hierarchy dumps in `directory`, without their suffix, sorted."""
+    suffix: str = diagnostics.HIERARCHY_SUFFIX
+    return sorted(p.name.removesuffix(suffix) for p in directory.glob(f"*{suffix}"))
 
 
 def json_body(r: Response) -> Json:

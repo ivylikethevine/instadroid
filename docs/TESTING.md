@@ -29,8 +29,9 @@ pytest -q --cov --cov-report=term-missing    # with coverage; fails under the fl
 
 Hermetic: no emulator, no Instagram account, no network. The device-driving code (login, feed
 navigation, share sheet, carousels, stories, the scrape loop) runs against `tests/fakedevice.py`, the
-adb CLI against `tests/fakeadb.py`, the feed server against FastAPI's test client
-(`tests/feedclient.py`), and every database is a temporary SQLite file.
+adb CLI against `tests/fakeadb.py`, `docker` and `sudo` against `tests/dockerhost.py`'s stand-ins,
+the feed server against FastAPI's test client (`tests/feedclient.py`), and every database is a
+temporary SQLite file.
 
 **The coverage floor is 100%**, `fail_under` in `pyproject.toml`'s `[tool.coverage.report]`, measured
 over `app/`. pytest-cov enforces it, so a run under the floor fails. The README's coverage badge is
@@ -54,9 +55,12 @@ served by `pages.yml`; the badge turns bright green at that same `fail_under`.
 The rest are opt-in: `fast_offline`, the device-flow setup (paths under `tmp_path`, test credentials,
 and no pauses: a sleep moves `time.time()` on instead of waiting); `con`, a fresh database with the
 scraper's schema (a copy of one `db_init()` built once per session), in `db_paths`' layout, which a
-migration test uses alone; `scraper_app`, the feed server over `con`'s database; and `poll_window`, a
-fixed poll interval and retry schedule. `tests/feedclient.py`'s `make_app()` builds the feed server over
-a hand-written older schema instead.
+migration test uses alone; `scraper_app`, the feed server over `con`'s database; `poll_window`, a
+fixed poll interval and retry schedule; `docker_host`, the `docker` and `sudo` stand-ins first on
+`PATH`, answering from state a test stages; `dev_dirs` and `ready_baseline`, `new-profile`'s working
+folders under `tmp_path` and a host that passes the baseline's checks; and `scratch_profiles`, a
+throwaway profile package root a test can write profiles into. `tests/feedclient.py`'s `make_app()`
+builds the feed server over a hand-written older schema instead.
 
 ## Tier 2: static contracts
 

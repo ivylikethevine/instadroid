@@ -23,7 +23,12 @@ MIN_MAJOR: int = 424  # oldest Instagram version this project supports: the lowe
 # None means the newest validated build. tests/test_profiles.py checks it's a validated build.
 DEFAULT_BUILD: str | None = "450.0.0.50.77"
 _NAME: re.Pattern[str] = re.compile(r"^v(\d{3})$")
-ROOT: Path = Path(__file__).parent
+
+
+def _roots() -> list[Path]:
+    """The directories profile packages are found in: this package's import path, read at call time (a
+    scratch directory put ahead of it, as profile development's tests do, is searched first)."""
+    return [Path(p) for p in __path__]
 
 
 def version_key(build: str) -> tuple[int, ...]:
@@ -39,13 +44,19 @@ def normalize(name: str) -> str:
 
 def available() -> list[str]:
     """Profile directory names at or above MIN_MAJOR, ascending: every vXYZ/ with an __init__.py."""
-    names: list[str] = []
+    names: set[str] = set()
     d: Path
-    for d in ROOT.iterdir():
+    for d in (d for root in _roots() for d in root.iterdir()):
         m: re.Match[str] | None = _NAME.match(d.name)
         if m and (d / "__init__.py").is_file() and int(m.group(1)) >= MIN_MAJOR:
-            names.append(d.name)
+            names.add(d.name)
     return sorted(names)
+
+
+def profile_dir(name: str) -> Path:
+    """The directory of profile `name`: where its package is, or where a new one goes (the first root)."""
+    name = normalize(name)
+    return next((r / name for r in _roots() if (r / name / "__init__.py").is_file()), _roots()[0] / name)
 
 
 def load(name: str) -> BaseProfile:
@@ -137,7 +148,7 @@ def select(requested: str = "", installed: str | None = None) -> tuple[BaseProfi
 
 def fixtures_dir(name: str) -> Path:
     """The directory of the test fixtures shipped with a profile."""
-    return ROOT / normalize(name) / "fixtures"
+    return profile_dir(name) / "fixtures"
 
 
 def fixture(name: str, filename: str) -> Path:

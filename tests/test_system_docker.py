@@ -1,88 +1,73 @@
 """scripts/system-docker.sh, which the host scripts source: plain `docker` on a host whose daemon runs as
-root, and the system's daemon through sudo where `docker` reaches a rootless one. Both commands are
-stand-ins on PATH; nothing here runs Docker or sudo."""
+root, and the system's daemon through sudo where `docker` reaches a rootless one. docker and sudo are
+tests/dockerhost.py's stand-ins; nothing here runs Docker or sudo."""
 
-import os
 import subprocess
-from pathlib import Path
 
 import pytest
 from devtools import ROOT
+from devtools.new_profile import SYSTEM_DOCKER
 
-ROOTED: str = '["name=seccomp,profile=builtin","name=cgroupns"]'
-ROOTLESS: str = '["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]'
+from tests.dockerhost import ROOTED, ROOTLESS, SUDO_DOCKER, DockerHost
+from tests.support import path_first, source_and_run
 
 
-def _stub_env(tmp_path: Path, security: str | None) -> dict[str, str]:
-    """PATH with stand-ins for docker and sudo: `docker info` answers `security` (fails for None),
-    `docker compose ps` lists app as running, and anything else echoes its command line."""
-    bin_dir: Path = tmp_path / "bin"
-    bin_dir.mkdir()
-    info: str = f"echo '{security}'" if security is not None else "exit 1"
-    (bin_dir / "docker").write_text(
-        f'#!/bin/sh\nif [ "$1" = info ]; then {info}; exit; fi\n'
-        'case "$*" in "compose ps --status running --services") echo app; exit ;; esac\n'
-        'echo "docker $*"\n'
+@pytest.fixture(scope="module")
+def host(tmp_path_factory: pytest.TempPathFactory) -> DockerHost:
+    """The stand-ins, written once; each test stages the host it needs."""
+    return DockerHost(tmp_path_factory.mktemp("docker-host"))
+
+
+def _print(host: DockerHost) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(SYSTEM_DOCKER), "--print"],
+        env=path_first(host.bin),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
-    (bin_dir / "sudo").write_text('#!/bin/sh\necho "sudo $*"\n')
-    stub: Path
-    for stub in bin_dir.iterdir():
-        stub.chmod(0o755)
-    return {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
-
-
-def _bash(args: list[str], env: dict[str, str]) -> list[str]:
-    done: subprocess.CompletedProcess[str] = subprocess.run(
-        args, env=env, capture_output=True, text=True, timeout=30, check=True
-    )
-    return done.stdout.splitlines()
-
-
-def run_sourced(tmp_path: Path, security: str | None) -> list[str]:
-    """Source the file with stand-ins for docker and sudo, run `docker compose ps`, and give what the
-    script printed: $docker_cmd, then the command line each stand-in got."""
-    script: str = f'. "{ROOT}/scripts/system-docker.sh"; echo "$docker_cmd"; docker compose ps'
-    return _bash(["bash", "-euo", "pipefail", "-c", script], _stub_env(tmp_path, security))
-
-
-@pytest.mark.parametrize("security", [ROOTED, None], ids=["rooted", "unreachable"])
-def test_a_rooted_host_runs_docker_as_it_is(tmp_path: Path, security: str | None) -> None:
-    assert run_sourced(tmp_path, security) == ["docker", "docker compose ps"]
-
-
-def test_a_rootless_daemon_sends_the_calls_through_sudo(tmp_path: Path) -> None:
-    assert run_sourced(tmp_path, ROOTLESS) == [
-        "sudo docker",
-        "sudo env -u DOCKER_HOST -u DOCKER_CONTEXT docker compose ps",
-    ]
 
 
 @pytest.mark.parametrize(
-    ("security", "words"),
+    ("security", "docker_cmd", "sudo"),
     [
-        (ROOTED, ["docker"]),
-        (ROOTLESS, ["sudo", "env", "-u", "DOCKER_HOST", "-u", "DOCKER_CONTEXT", "docker"]),
+        (ROOTED, "docker", []),
+        (None, "docker", []),
+        (ROOTLESS, "sudo docker", ["sudo env -u DOCKER_HOST -u DOCKER_CONTEXT docker compose ps"]),
     ],
-    ids=["rooted", "rootless"],
+    ids=["rooted", "unreachable", "rootless"],
 )
-def test_print_gives_the_command_one_word_a_line(tmp_path: Path, security: str, words: list[str]) -> None:
-    env: dict[str, str] = _stub_env(tmp_path, security)
-    assert _bash(["bash", f"{ROOT}/scripts/system-docker.sh", "--print"], env) == words
+def test_sourced_its_docker_calls_reach_the_daemon_redroid_needs(
+    host: DockerHost, security: str | None, docker_cmd: str, sudo: list[str]
+) -> None:
+    host.stage(security)
+    snippet: str = 'echo "$docker_cmd"; docker compose ps'
+    assert source_and_run(SYSTEM_DOCKER, snippet, path_first(host.bin)) == [docker_cmd]
+    assert host.compose_calls() == [["compose", "ps"]]
+    assert host.sudo_calls() == sudo
 
 
-def test_run_without_print_is_a_usage_error(tmp_path: Path) -> None:
-    raised: pytest.ExceptionInfo[subprocess.CalledProcessError]
-    with pytest.raises(subprocess.CalledProcessError) as raised:
-        _bash(["bash", f"{ROOT}/scripts/system-docker.sh"], _stub_env(tmp_path, ROOTED))
-    assert raised.value.returncode == 2
+@pytest.mark.parametrize(
+    ("security", "words"), [(ROOTED, ["docker"]), (ROOTLESS, list(SUDO_DOCKER))], ids=["rooted", "rootless"]
+)
+def test_print_gives_the_command_one_word_a_line(host: DockerHost, security: str, words: list[str]) -> None:
+    host.stage(security)
+    assert _print(host).stdout.splitlines() == words
 
 
-def test_service_running_reads_compose(tmp_path: Path) -> None:
-    script: str = (
-        f'. "{ROOT}/scripts/system-docker.sh"; service_running app && echo app;'
-        " service_running redroid || echo no-redroid; pwd"
+def test_run_without_print_is_a_usage_error(host: DockerHost) -> None:
+    host.stage()
+    done: subprocess.CompletedProcess[str] = subprocess.run(
+        ["bash", str(SYSTEM_DOCKER)], env=path_first(host.bin), capture_output=True, text=True, timeout=30
     )
-    assert _bash(["bash", "-euo", "pipefail", "-c", script], _stub_env(tmp_path, ROOTED)) == [
+    assert done.returncode == 2
+
+
+def test_service_running_reads_compose(host: DockerHost) -> None:
+    host.stage(services=["app"])
+    snippet: str = "service_running app && echo app; service_running redroid || echo no-redroid; pwd"
+    assert source_and_run(SYSTEM_DOCKER, snippet, path_first(host.bin)) == [
         "app",
         "no-redroid",
         str(ROOT),  # the repository root, whatever the caller's folder

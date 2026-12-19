@@ -10,7 +10,7 @@ from uiautomator2.exceptions import HTTPError, LaunchUiAutomationError, UiObject
 
 from tests.deviceflows import feed_device, following_screen, run_caps
 from tests.fakedevice import FakeDevice
-from tests.support import record_drift_baseline
+from tests.support import dump_stems, record_drift_baseline
 
 pytestmark: pytest.MarkDecorator = pytest.mark.usefixtures("fast_offline")
 
@@ -21,10 +21,6 @@ def empty_feed_device() -> FakeDevice:
     d.screens["following"] = following_screen(cards=[])
     d.scroll = {}
     return d
-
-
-def _dumps() -> list[str]:
-    return sorted(p.name.removesuffix("_hierarchy.xml") for p in config.DEBUG_DIR.glob("*_hierarchy.xml"))
 
 
 def test_empty_screens_reopen_the_feed_once_then_stop_the_run(
@@ -38,7 +34,7 @@ def test_empty_screens_reopen_the_feed_once_then_stop_the_run(
 
     assert len(d.swipes) == 4  # 3 empty screens, reopen, 3 more, stop — not all 25
     assert d.history.count("menu") == 3  # the run's two opens (as below) plus exactly one reopen
-    assert _dumps() == ["empty_feed0", "empty_feed1", "last"]
+    assert dump_stems(config.DEBUG_DIR) == ["empty_feed0", "empty_feed1", "last"]
     warning: str | None = stats["metrics"].get("warning")
     assert warning is not None
     assert "reopened the feed" in warning

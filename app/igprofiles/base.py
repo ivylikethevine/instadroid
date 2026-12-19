@@ -2,7 +2,7 @@
 
 import re
 from itertools import pairwise
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 # closed=True (PEP 728) says a selector set has exactly these keys, so iterating one (screens.py) yields
 # the value types below rather than `object`. typing.TypedDict only accepts it from Python 3.15.
@@ -94,7 +94,7 @@ class Selectors(TypedDict, closed=True):
 type SelectorValue = str | list[str] | tuple[str, ...] | re.Pattern[str] | dict[str, str]
 
 # The Selectors keys grouped by value type, for versioning.SELECTORS's typed lookup.
-# _check_key_groups() below makes the type checker hold each group to the types declared above.
+# check_key_groups() below makes the type checker hold each group to the types declared above.
 type StrKey = Literal[
     "header_id",
     "caption_class",
@@ -145,12 +145,14 @@ type StrTupleKey = Literal["media_ids", "story_tray_ids"]
 type StrDictKey = Literal["alt_kind"]
 
 
-def _check_key_groups(
-    s: Selectors, a: StrKey, b: StrListKey, c: PatternKey, d: StrTupleKey, e: StrDictKey
-) -> tuple[str, list[str], re.Pattern[str], tuple[str, ...], dict[str, str]]:
-    """Never called: indexing Selectors with each group is how the type checker confirms every key in a
-    group exists and holds that group's type."""
-    return s[a], s[b], s[c], s[d], s[e]
+if TYPE_CHECKING:
+
+    def check_key_groups(
+        s: Selectors, a: StrKey, b: StrListKey, c: PatternKey, d: StrTupleKey, e: StrDictKey
+    ) -> tuple[str, list[str], re.Pattern[str], tuple[str, ...], dict[str, str]]:
+        """Type-checked, never run: indexing Selectors with each group is how the type checker confirms
+        every key in a group exists and holds that group's type."""
+        return s[a], s[b], s[c], s[d], s[e]
 
 
 class BaseProfile:

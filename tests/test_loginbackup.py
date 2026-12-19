@@ -15,6 +15,7 @@ import pytest
 from instadroid import adbcli, config, control, loginbackup
 
 from tests.fakeadb import FakeAdb
+from tests.support import stub_commands
 
 NOW: datetime = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
 PKG: str = config.IG_PKG
@@ -204,12 +205,8 @@ printf 'out of %s' "$3"
 def adb_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """An adb first on PATH, ahead of any real one, that logs its arguments to the returned file, fails on
     `fail` and hangs on `hang`."""
-    bin_dir: Path = tmp_path / "bin"
-    bin_dir.mkdir()
     calls: Path = tmp_path / "calls"
-    script: Path = bin_dir / "adb"
-    _ = script.write_text(FAKE_ADB.replace("{calls}", str(calls)))
-    script.chmod(0o755)
+    bin_dir: Path = stub_commands(tmp_path / "bin", {"adb": FAKE_ADB.replace("{calls}", str(calls))})
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.defpath}")
     monkeypatch.setattr(config, "ADB_ADDR", "127.0.0.1:5555")
     return calls

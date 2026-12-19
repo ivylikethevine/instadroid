@@ -50,8 +50,9 @@ from shared.errors import short_error
 
 from devtools import ROOT, promote_dump
 
-PROFILES_DIR: Path = igprofiles.ROOT
-DEV_DIR: Path = ROOT / "local" / "data" / "debug" / "profile-dev"  # /debug/profile-dev in the container
+DEV_SUBDIR: str = (
+    "local/data/debug/profile-dev"  # under the repository root; /debug/profile-dev in the container
+)
 CONTAINER_DEV_DIR: str = "/debug/profile-dev"
 # Screens whose dumps the parsers read, so a fixture of them checks parse output, not just selectors.
 PARSED_SCREENS: tuple[str, str, str] = ("feed", "home_feed", "following_list")
@@ -128,10 +129,11 @@ SELECTORS: Selectors = {{**SELECTORS_{parent_major}}}
     return {"__init__.py": init, "selectors.py": selectors}
 
 
-def fork(build: str, root: Path = PROFILES_DIR, today: date | None = None) -> Path:
-    """Create igprofiles/v<major>/ for `build`, subclassing the profile that covers it now. Only for a
-    build whose `check` found drift. Refuses when that profile has already validated builds at or above
-    this major: the fork would take them over without anyone checking they still work."""
+def fork(build: str, root: Path | None = None, today: date | None = None) -> Path:
+    """Create igprofiles/v<major>/ (in `root`, default where igprofiles puts a new profile) for `build`,
+    subclassing the profile that covers it now. Only for a build whose `check` found drift. Refuses when
+    that profile has already validated builds at or above this major: the fork would take them over without
+    anyone checking they still work."""
     major: int = parse_version(build)
     parent: BaseProfile = covering_profile(build)
     if parent.major == major:
@@ -142,7 +144,7 @@ def fork(build: str, root: Path = PROFILES_DIR, today: date | None = None) -> Pa
             f"{parent.name} has validated builds at or above {major} ({', '.join(later)}), which a v{major} fork"
             f" would take over. If {major} really differs from them, the change point is later: see docs/PROFILES.md"
         )
-    target: Path = root / f"v{major}"
+    target: Path = root / f"v{major}" if root else igprofiles.profile_dir(f"v{major}")
     if target.exists():
         raise ValueError(f"{target} already exists")
     target.mkdir(parents=True)
@@ -156,8 +158,9 @@ def fork(build: str, root: Path = PROFILES_DIR, today: date | None = None) -> Pa
 # --- baseline --------------------------------------------------------------------------------------
 
 
-def dev_dir(build: str, root: Path = DEV_DIR) -> Path:
-    return root / str(parse_version(build, below_floor=True))
+def dev_dir(build: str) -> Path:
+    """Where profile development keeps `build`'s baseline: its dumps, database and log."""
+    return ROOT / DEV_SUBDIR / str(parse_version(build, below_floor=True))
 
 
 def baseline_env(
@@ -187,10 +190,12 @@ SYSTEM_DOCKER: Path = ROOT / "scripts" / "system-docker.sh"
 
 
 def compose_run(
-    args: Sequence[str], env: dict[str, str], root: Path = ROOT, docker: Sequence[str] = DOCKER
+    args: Sequence[str], env: dict[str, str], root: Path | None = None, docker: Sequence[str] = DOCKER
 ) -> list[str]:
-    """`docker compose run` for the app service with this working tree's app/ mounted over the image's,
-    so the profile being developed (and any selector edit) is what runs, without a rebuild."""
+    """`docker compose run` for the app service with this working tree's app/ (`root`, default the
+    repository's) mounted over the image's, so the profile being developed (and any selector edit) is what
+    runs, without a rebuild."""
+    root = root or ROOT
     cmd: list[str] = [*docker, "compose", "--project-directory", str(root), "run", "--rm", "--no-deps"]
     cmd += ["-v", f"{root / 'app'}:/app:ro"]
     key: str
@@ -677,7 +682,7 @@ def validate(build: str) -> int:
             f"Instagram {build} can't be marked validated with {profile.name} yet:", *problems, sep="\n  - "
         )
         return 1
-    add_validated(PROFILES_DIR / profile.name / "__init__.py", build)
+    add_validated(igprofiles.profile_dir(profile.name) / "__init__.py", build)
     assert run is not None
     print(f"added {build} to {profile.name}'s validated builds. Still by hand:")
     print("  - add a row to docs/COMPATIBILITY.md and a run log entry to docs/RUNS.md:")

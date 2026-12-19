@@ -1,6 +1,7 @@
 """scraper.py's subcommands, run the way `python scraper.py ...` runs them, with the device, the scrape and
 the installer replaced so nothing reaches a real device."""
 
+import re
 import runpy
 import sqlite3
 import subprocess
@@ -10,12 +11,12 @@ from typing import NoReturn
 
 import igprofiles
 import pytest
-from devtools import ROOT
-from instadroid import config, db, device, diagnostics, install, loginbackup, navigation, scrape, tune
+from instadroid import config, db, device, loginbackup, navigation, scrape, tune
 
+from tests.deviceflows import install_records
 from tests.fakeadb import FakeAdb
 from tests.fakedevice import FakeDevice
-from tests.support import insert_post, record_run_ago, run_scraper
+from tests.support import dump_stems, insert_post, record_run_ago, run_scraper
 
 pytestmark: pytest.MarkDecorator = pytest.mark.usefixtures("scraper_cli")
 
@@ -25,7 +26,9 @@ def test_scraper_py_runs_as_a_script(
 ) -> None:
     """`python scraper.py ...`: the `__main__` block hands the command line to main()."""
     monkeypatch.setattr(sys, "argv", ["scraper.py", "compat"])
-    _ = runpy.run_path(str(ROOT / "app" / "scraper.py"), run_name="__main__")
+    _ = runpy.run_module(
+        "scraper", run_name="__main__"
+    )  # top-level: no re-import warning, unlike a package's
     assert "(no runs that reached the device yet)" in capsys.readouterr().out
 
 
@@ -60,11 +63,11 @@ def test_once_prints_the_run_and_exits_non_zero_when_it_failed(
         run_scraper(monkeypatch, "once")
 
 
-def test_once_refuses_past_the_daily_run_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_once_refuses_past_the_daily_run_budget(
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(config, "MAX_RUNS_PER_DAY", 1)
-    con: sqlite3.Connection
-    with db.db_init() as con:
-        record_run_ago(con, 30)
+    record_run_ago(con, 30)
     ran: list[int] = []
 
     def run(con: sqlite3.Connection) -> tuple[scrape.RunStats, None]:
@@ -81,39 +84,29 @@ def test_once_refuses_past_the_daily_run_budget(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_login_stops_instagram_afterwards_even_when_it_raises(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    scraper_cli: FakeDevice, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    stopped: list[str] = []
-
-    def force_stop(d: FakeDevice, package: str) -> None:
-        stopped.append(package)
-
     def logged_in(d: FakeDevice) -> None:
         pass
 
     def challenge(d: FakeDevice) -> None:
         raise RuntimeError("Instagram wants a human")
 
-    monkeypatch.setattr(device, "force_stop", force_stop)
+    stop: str = f"am force-stop {config.IG_PKG}"
     monkeypatch.setattr(navigation, "ensure_logged_in", logged_in)
     run_scraper(monkeypatch, "login")
     assert "logged in" in capsys.readouterr().out
+    assert scraper_cli.shell_calls.count(stop) == 1
     monkeypatch.setattr(navigation, "ensure_logged_in", challenge)
     with pytest.raises(RuntimeError):
         run_scraper(monkeypatch, "login")
-    assert stopped == [config.IG_PKG, config.IG_PKG]
+    assert scraper_cli.shell_calls.count(stop) == 2
 
 
 def test_install_passes_the_version_and_rejects_extra_arguments(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    asked: list[str | None] = []
-
-    def install_version(d: FakeDevice, version: str | None = None) -> str:
-        asked.append(version)
-        return version or "446.0.0.49.77"
-
-    monkeypatch.setattr(install, "install_instagram_version", install_version)
+    asked: list[str | None] = install_records(monkeypatch, "446.0.0.49.77")
     run_scraper(monkeypatch, "install")
     run_scraper(monkeypatch, "install", "444.0.0.46.85")
     assert asked == [None, "444.0.0.46.85"]
@@ -125,14 +118,8 @@ def test_install_passes_the_version_and_rejects_extra_arguments(
 def test_dump_saves_the_current_screen(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    dumps: list[str] = []
-
-    def dump_debug(d: FakeDevice, name: str, xml: str | None = None) -> None:
-        dumps.append(name)
-
-    monkeypatch.setattr(diagnostics, "dump_debug", dump_debug)
     run_scraper(monkeypatch, "dump")
-    assert dumps == ["manual"] and "wrote" in capsys.readouterr().out
+    assert dump_stems(config.DEBUG_DIR) == ["manual"] and "wrote" in capsys.readouterr().out
 
 
 def test_doctor_prints_the_report_over_plain_adb(
@@ -142,22 +129,22 @@ def test_doctor_prints_the_report_over_plain_adb(
     fake_adb.replies[""] = subprocess.CompletedProcess(["adb"], 1, "", "error: device offline")
     run_scraper(monkeypatch, "doctor")
     out: str = capsys.readouterr().out
-    assert "\ninstadroid doctor " in out and "no runs recorded yet" in out  # after db_init's migration log
+    assert re.search(r"^instadroid doctor ", out, re.M) and "no runs recorded yet" in out
     assert f"adb can't reach {config.ADB_ADDR} (no answer)" in out
     assert fake_adb.calls[0] == ["get-state"]
 
 
-def test_compat_lists_run_pairs(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_compat_lists_run_pairs(
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     run_scraper(monkeypatch, "compat")
     assert "(no runs that reached the device yet)" in capsys.readouterr().out
-    con: sqlite3.Connection = db.db_init()
     snapshot: device.DeviceSnapshot = {
         "ig_version": "446.0.0.49.77",
         "redroid_image": "erstt/redroid:13",
         "selector_profile": "v424",
     }
     db.record_run(con, "2026-09-14T10:00:00+00:00", "2026-09-14T10:05:00+00:00", 3, None, snapshot)
-    con.close()
     run_scraper(monkeypatch, "compat")
     assert "erstt/redroid:13 | 446.0.0.49.77 | v424 | 1 (1, 1) | 3 | 2026-09-14" in capsys.readouterr().out
 
@@ -220,11 +207,9 @@ def test_login_backup_and_restore_print_where_the_data_went_and_exit_non_zero_on
 
 
 def test_rename_moves_history_and_checks_its_arguments(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    con: sqlite3.Connection = db.db_init()
     insert_post(con, "p1", username="old_name")
-    con.close()
     run_scraper(monkeypatch, "rename", "old_name", "new_name")
     assert "moved 1 post(s) from 'old_name' to 'new_name'" in capsys.readouterr().out
     run_scraper(monkeypatch, "rename", "--dismiss", "old_name", "new_name")
@@ -237,18 +222,7 @@ def test_rename_moves_history_and_checks_its_arguments(
         run_scraper(monkeypatch, "rename", "--dismiss", "only_one")
 
 
-def test_no_subcommand_runs_the_poll_loop(monkeypatch: pytest.MonkeyPatch) -> None:
-    started: list[bool] = []
-
-    def main() -> None:
-        started.append(True)
-
-    monkeypatch.setattr(scrape, "main", main)
-    run_scraper(monkeypatch)
-    assert started == [True]
-
-
-def test_an_unknown_subcommand_exits_without_starting_the_poll_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_no_subcommand_runs_the_poll_loop_and_an_unknown_one_exits(monkeypatch: pytest.MonkeyPatch) -> None:
     started: list[bool] = []
 
     def main() -> None:
@@ -258,6 +232,8 @@ def test_an_unknown_subcommand_exits_without_starting_the_poll_loop(monkeypatch:
     with pytest.raises(SystemExit, match="unknown subcommand 'onc'"):
         run_scraper(monkeypatch, "onc")
     assert started == []
+    run_scraper(monkeypatch)
+    assert started == [True]
 
 
 def test_tune_forces_the_tuning_and_exits_non_zero_when_it_failed(

@@ -1,17 +1,13 @@
 """The /data snapshot check before Instagram is replaced (install.snapshot_problem()): `scraper.py install`
 refuses without a recent snapshot, unless --force."""
 
-import os
-import time
 from pathlib import Path
 
 import pytest
 from instadroid import config, install
 
-from tests.fakedevice import FakeDevice
-from tests.support import run_scraper
-
-DAY: float = 86400
+from tests.deviceflows import install_records
+from tests.support import backdate, run_scraper
 
 
 @pytest.fixture
@@ -26,8 +22,7 @@ def snapshots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _snapshot(folder: Path, days_old: float) -> None:
     path: Path = folder / f"android-{days_old:g}.tar.gz"
     path.write_bytes(b"")
-    at: float = time.time() - days_old * DAY
-    os.utime(path, (at, at))
+    backdate(path, days_old)
 
 
 def test_no_snapshot_is_a_problem(snapshots: Path) -> None:
@@ -43,8 +38,8 @@ def test_the_newest_snapshot_decides(snapshots: Path) -> None:
     assert install.snapshot_problem() is None
 
 
-def test_zero_turns_the_check_off(snapshots: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(config, "SNAPSHOT_MAX_DAYS", 0)
+def test_zero_turns_the_check_off() -> None:
+    assert config.SNAPSHOT_MAX_DAYS == 0  # conftest's setting, with no snapshot anywhere
     assert install.snapshot_problem() is None
 
 
@@ -52,13 +47,7 @@ def test_zero_turns_the_check_off(snapshots: Path, monkeypatch: pytest.MonkeyPat
 def test_install_refuses_without_a_recent_snapshot_unless_forced(
     snapshots: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    asked: list[str | None] = []
-
-    def install_version(d: FakeDevice, version: str | None = None) -> str:
-        asked.append(version)
-        return version or "450.0.0.50.77"
-
-    monkeypatch.setattr(install, "install_instagram_version", install_version)
+    asked: list[str | None] = install_records(monkeypatch, "450.0.0.50.77")
     with pytest.raises(SystemExit, match="no /data snapshot in .*or pass --force"):
         run_scraper(monkeypatch, "install", "444.0.0.46.85")
     assert asked == []

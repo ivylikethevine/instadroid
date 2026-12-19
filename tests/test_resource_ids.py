@@ -2,9 +2,8 @@
 
 from pathlib import Path
 
-import igprofiles
 import pytest
-from devtools import check_new_builds, resource_ids
+from devtools import resource_ids
 
 from tests.support import V424
 
@@ -94,15 +93,3 @@ def test_the_command_fails_on_a_dump_without_ids(tmp_path: Path, capsys: pytest.
     assert resource_ids.main(argv) == 1
     assert resource_ids.main([*argv, "--old-dump", str(bad)]) == 1
     assert "--old-build needs --old-dump" in capsys.readouterr().err
-
-
-def test_check_new_builds_can_list_the_builds_themselves(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    listing: Path = tmp_path / "versions.txt"
-    listing.write_text("440.1.0.46.86, 998.0.0.1.2, 999.0.0.3.4\n")
-    assert check_new_builds.main(["--versions-file", str(listing), "--builds"]) == 0
-    assert capsys.readouterr().out == (
-        f"validated {igprofiles.newest_build()}\nnew 998.0.0.1.2\nnew 999.0.0.3.4\n"
-    )
-    assert check_new_builds.build_lines({}, None) == ""

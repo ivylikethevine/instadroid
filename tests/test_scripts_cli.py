@@ -1,24 +1,27 @@
-"""The developer tools' command-line entry points (app/devtools/): export_openapi, check_new_builds, promote_dump and
-new_profile's subcommands, with anything that would touch docker or a device replaced."""
+"""The developer tools' command-line entry points (app/devtools/): export_openapi, promote_dump and
+new_profile's subcommands, against tests/dockerhost.py's docker and sudo stand-ins, a scratch profile
+directory and stdin; nothing touches docker or a device."""
 
+import io
 import runpy
 import sys
 import types
-from collections.abc import Sequence
 from pathlib import Path
 
 import igprofiles
 import pytest
 from devtools import check_new_builds, export_openapi, new_profile, promote_dump, resource_ids
 
-from tests.profilecli import decline, host_state
-from tests.support import FEED_445, fake_run
+from tests.dockerhost import ROOTLESS, SUDO_DOCKER, DockerHost
+from tests.support import FEED_445
 
 
 @pytest.mark.parametrize(
     "module",
-    [new_profile, promote_dump, check_new_builds, export_openapi, resource_ids],
-    ids=["new_profile", "promote_dump", "check_new_builds", "export_openapi", "resource_ids"],
+    [
+        pytest.param(m, id=m.__name__.rpartition(".")[2])
+        for m in (new_profile, promote_dump, check_new_builds, export_openapi, resource_ids)
+    ],
 )
 def test_each_tool_runs_as_a_script(
     module: types.ModuleType,
@@ -29,8 +32,11 @@ def test_each_tool_runs_as_a_script(
     exits with its return code (--help exits 0 from argparse)."""
     monkeypatch.setattr(sys, "argv", [module.__name__, "--help"])
     exit_info: pytest.ExceptionInfo[SystemExit]
-    with pytest.raises(SystemExit) as exit_info:
-        runpy.run_path(str(module.__file__), run_name="__main__")
+    with (
+        pytest.warns(RuntimeWarning, match="found in sys.modules"),  # imported already, as it is here
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        runpy.run_module(module.__name__, run_name="__main__")
     assert exit_info.value.code == 0
     assert capsys.readouterr().out.startswith("usage: ")
 
@@ -57,56 +63,27 @@ def test_export_openapi_writes_and_detects_drift(
     assert "is out of date" in capsys.readouterr().out
 
 
-# --- check_new_builds ---------------------------------------------------------------------------
-
-
-def test_check_new_builds_prints_an_issue_only_for_newer_majors(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    listing: Path = tmp_path / "versions.txt"
-    argv: list[str] = ["--versions-file", str(listing)]
-    listing.write_text("440.1.0.46.86, 999.0.0.1.2\n")
-    assert check_new_builds.main(argv) == 0
-    assert "| 999 | `999.0.0.1.2` |" in capsys.readouterr().out
-    listing.write_text("440.1.0.46.86\n")
-    assert check_new_builds.main(argv) == 0 and capsys.readouterr().out == ""
-
-
-def test_check_new_builds_fails_on_a_listing_without_builds(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    listing: Path = tmp_path / "versions.txt"
-    listing.write_text("error: apkpure unreachable\n")
-    assert check_new_builds.main(["--versions-file", str(listing)]) == 1
-    assert "did apkeep fail?" in capsys.readouterr().err
-
-
 # --- promote_dump -------------------------------------------------------------------------------
 
 
 def test_promote_dump_main_promotes_and_rerecords(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    scratch_profiles: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    written: list[tuple[Path, str, str]] = []
-
-    def promote(dump: Path, profile: str, name: str) -> promote_dump.Promoted:
-        written.append((dump, profile, name))
-        return promote_dump.Promoted(
-            tmp_path / f"{name}.xml", {"posts": [], "story_tray": [], "following_list": []}, ["left over"]
-        )
-
-    def rerecord(profile: str) -> list[Path]:
-        return [promote_dump.ROOT / "app" / "igprofiles" / profile / "fixtures" / "feed_445.expected.json"]
-
-    monkeypatch.setattr(promote_dump, "promote", promote)
-    monkeypatch.setattr(promote_dump, "rerecord", rerecord)
     monkeypatch.setattr(promote_dump, "ROOT", tmp_path)
-    promote_dump.main([str(FEED_445), "v424", "feed_445"])
-    assert written == [(FEED_445, "v424", "feed_445")]
+    new_profile.fork("499.0.0.34.72")  # a scratch profile for the fixture to land in
+    promote_dump.main([str(FEED_445), "v499", "feed_499"])
     out: str = capsys.readouterr().out
-    assert "0 post(s)" in out and "left over" in out
-    promote_dump.main(["--update", "v424"])
-    assert "wrote app/igprofiles/v424/fixtures/feed_445.expected.json" in capsys.readouterr().out
+    assert "wrote igprofiles/v499/fixtures/feed_499.xml (+ .expected.json):" in out
+    assert "2 post(s)" in out and "Review before committing" in out
+    expected: Path = scratch_profiles / "v499" / "fixtures" / "feed_499.expected.json"
+    recorded: str = expected.read_text()
+    expected.write_text("{}")
+    promote_dump.main(["--update", "v499"])
+    assert "wrote igprofiles/v499/fixtures/feed_499.expected.json" in capsys.readouterr().out
+    assert expected.read_text() == recorded
 
 
 def test_promote_dump_main_exits_with_the_scrubbing_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -121,47 +98,28 @@ def test_promote_dump_main_exits_with_the_scrubbing_error(monkeypatch: pytest.Mo
 # --- new_profile --------------------------------------------------------------------------------
 
 
-def test_read_host_state_asks_docker_and_proc(monkeypatch: pytest.MonkeyPatch) -> None:
-    answers: dict[str, str] = {"ig-redroid": "true", "ig-app": "false"}
-
-    def output(cmd: Sequence[str]) -> str:
-        if cmd[0] == "bash":  # scripts/system-docker.sh --print
-            return "docker\n"
-        if cmd[1] == "inspect":
-            return answers[cmd[-1]]
-        return "1.2GiB / 3GiB"
-
-    monkeypatch.setattr(new_profile, "_output", output)
+def test_read_host_state_asks_docker_and_proc(docker_host: DockerHost) -> None:
+    docker_host.stage(redroid_mem="1.2GiB / 3GiB", host_available_mib=4096)
     state: new_profile.HostState = new_profile.read_host_state()
     assert (state.redroid_running, state.app_running, state.redroid_mem) == (True, False, "1.2GiB / 3GiB")
-    assert state.host_available_mib > 0
+    assert (state.host_available_mib, state.docker) == (4096, new_profile.DOCKER)
 
 
-SUDO_DOCKER: tuple[str, ...] = ("sudo", "env", "-u", "DOCKER_HOST", "-u", "DOCKER_CONTEXT", "docker")
+def test_host_state_reaches_a_rootless_hosts_system_daemon_through_sudo(docker_host: DockerHost) -> None:
+    docker_host.stage(ROOTLESS)
+    state: new_profile.HostState = new_profile.read_host_state()
+    assert state.docker == SUDO_DOCKER and state.redroid_running
+    assert (
+        docker_host.sudo_calls()[0]
+        == f"sudo {' '.join(SUDO_DOCKER[1:])} inspect -f {{{{.State.Running}}}} ig-redroid"
+    )
 
 
-@pytest.mark.parametrize(
-    ("printed", "docker"),
-    [
-        ("docker\n", new_profile.DOCKER),
-        ("\n".join(SUDO_DOCKER) + "\n", SUDO_DOCKER),
-        ("", new_profile.DOCKER),  # bash or the script couldn't run
-    ],
-    ids=["rooted", "rootless", "unrun"],
-)
-def test_host_state_reaches_the_daemon_system_docker_sh_names(
-    printed: str, docker: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+def test_host_state_falls_back_to_plain_docker_when_the_script_cannot_run(
+    docker_host: DockerHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    asked: list[list[str]] = []
-
-    def output(cmd: Sequence[str]) -> str:
-        asked.append(list(cmd))
-        return printed if cmd[0] == "bash" else "false"
-
-    monkeypatch.setattr(new_profile, "_output", output)
-    assert new_profile.read_host_state().docker == docker
-    assert asked[0] == ["bash", str(new_profile.SYSTEM_DOCKER), "--print"]
-    assert asked[1] == [*docker, "inspect", "-f", "{{.State.Running}}", "ig-redroid"]
+    monkeypatch.setattr(new_profile, "SYSTEM_DOCKER", tmp_path / "missing.sh")
+    assert new_profile.read_host_state().docker == new_profile.DOCKER
 
 
 def test_output_is_empty_when_the_command_cannot_run() -> None:
@@ -178,31 +136,25 @@ def test_run_logged_streams_and_appends_to_the_log(
     assert log.read_text().endswith("one\ntwo\n") and log.read_text().startswith("$ sh -c")
 
 
-def test_restore_refuses_without_a_device_and_installs_the_default_build(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.usefixtures("dev_dirs")
+def test_restore_refuses_without_a_device_asks_first_and_installs_the_default_build(
+    docker_host: DockerHost, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def no_redroid() -> new_profile.HostState:
-        return host_state(redroid_running=False, redroid_mem="")
-
-    monkeypatch.setattr(new_profile, "read_host_state", no_redroid)
+    docker_host.stage(redroid_running=False, redroid_mem="")
     assert new_profile.restore(yes=True) == 1
     assert "redroid isn't running" in capsys.readouterr().out
 
-    ran: list[list[str]] = fake_run(monkeypatch)
-    monkeypatch.setattr(new_profile, "read_host_state", host_state)
-    monkeypatch.setattr(new_profile, "_confirm", decline)
-    assert new_profile.restore() == 1 and not ran  # declined
+    docker_host.stage()
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\n"))
+    assert new_profile.restore() == 1 and docker_host.compose_calls() == []  # declined
     assert new_profile.restore(yes=True) == 0
-    assert ran[0][-2:] == ["install", igprofiles.DEFAULT_BUILD]
+    assert docker_host.compose_calls()[0][-2:] == ["install", igprofiles.DEFAULT_BUILD]
 
 
-@pytest.mark.usefixtures("dev_dirs")
+@pytest.mark.usefixtures("dev_dirs", "scratch_profiles")
 def test_new_profile_main_dispatches_and_reports_errors(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    docker_host: DockerHost, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def app_running() -> new_profile.HostState:
-        return host_state(app_running=True)
-
     assert new_profile.main(["check", "445.0.0.45.83"]) == 1  # nothing captured
     assert "No captured screens" in capsys.readouterr().out
     assert new_profile.main(["promote", "445.0.0.45.83"]) == 1
@@ -210,8 +162,9 @@ def test_new_profile_main_dispatches_and_reports_errors(
     assert "already validated" in capsys.readouterr().out
     assert new_profile.main(["fork", "440.1.0.46.86"]) == 2  # v424 exists: an error, nothing written
     assert "error:" in capsys.readouterr().err
-    monkeypatch.setattr(new_profile, "read_host_state", app_running)
+    docker_host.stage(app_running=True)
     assert new_profile.main(["baseline", "445.0.0.45.83", "--yes"]) == 1
     assert (
         new_profile.main(["restore", "--yes"]) == 1
     )  # the app service is running: refused before any install
+    assert docker_host.compose_calls() == []

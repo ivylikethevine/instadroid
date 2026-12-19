@@ -14,6 +14,8 @@ import pytest
 from devtools import leak_scan
 from devtools.leak_scan import Finding, Scanner
 
+from tests.fakedevice import hierarchy, node
+
 ALLOWED: frozenset[str] = leak_scan.allowlist()
 
 
@@ -94,21 +96,19 @@ def test_an_env_the_app_would_refuse_is_skipped_with_a_note(
     assert "both IG_USERNAME and IG_USERNAME_FILE are set" in capsys.readouterr().err
 
 
-def test_a_dump_gives_only_personal_kinds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_dump_gives_only_personal_kinds(tmp_path: Path) -> None:
     """Follower counts are promote-dump placeholders too, but not identifiers."""
-
-    def identifiers(xml: str) -> dict[str, str]:
-        return {
-            "1,234 followers": "0 followers",
-            "Real Display": "Display 1",
-            "A note long enough to be searched for": "Note 1",
-        }
-
-    monkeypatch.setattr(leak_scan, "identifiers", identifiers)
     dump: Path = tmp_path / "dump.xml"
-    dump.write_text("<hierarchy/>")
+    dump.write_text(
+        hierarchy(
+            node(desc="Follow Real Display"),
+            node(desc="real.friend shared a note: A note long enough to be searched for"),
+            node(cls="android.widget.TextView", text="1,234 followers"),
+        )
+    )
     assert leak_scan.from_dump(dump) == {
         "Real Display": "display name",
+        "real.friend": "username",
         "A note long enough to be searched for": "note",
     }
 

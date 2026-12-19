@@ -17,6 +17,7 @@ from instadroid import (
     config,
     control,
     device,
+    install,
     parsing,
     scrape,
     uidevice,
@@ -359,6 +360,19 @@ def connect_returns(monkeypatch: pytest.MonkeyPatch, d: FakeDevice) -> None:
         return d
 
     monkeypatch.setattr(device, "connect_device", connect)
+
+
+def install_records(monkeypatch: pytest.MonkeyPatch, installed: str) -> list[str | None]:
+    """install.install_instagram_version() stands in: it records the version asked for and reports that
+    version installed, or `installed` when none was asked for. Returns the list it records in."""
+    asked: list[str | None] = []
+
+    def install_version(d: uidevice.Device, version: str | None = None) -> str:
+        asked.append(version)
+        return version or installed
+
+    monkeypatch.setattr(install, "install_instagram_version", install_version)
+    return asked
 
 
 def connect_raises(monkeypatch: pytest.MonkeyPatch, error: BaseException) -> None:

@@ -1,6 +1,6 @@
-import os
+"""Device snapshots for the runs table, and pruning the debug directory."""
+
 import sqlite3
-import time
 from pathlib import Path
 
 import pytest
@@ -8,7 +8,7 @@ from instadroid import config, db, device, diagnostics
 from shared import sqlrows
 
 from tests.fakedevice import FakeDevice
-from tests.support import fetch_row
+from tests.support import backdate, fetch_row
 
 
 def test_device_snapshot_records_instagram_version_and_image(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -37,11 +37,9 @@ def debug_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return d
 
 
-def _touch(path: Path, days_old: float = 0.0) -> Path:
+def _touch(path: Path, days_old: float) -> Path:
     path.write_bytes(b"x")
-    t: float = time.time() - days_old * 86400
-    os.utime(path, (t, t))
-    return path
+    return backdate(path, days_old)
 
 
 def test_prune_debug_removes_old_loose_artifacts_but_not_other_files(debug_dir: Path) -> None:

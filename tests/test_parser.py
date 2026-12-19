@@ -10,9 +10,9 @@ from instadroid import capture, common, config, device, parsing, stories, versio
 from PIL import Image, ImageFile
 
 from tests.fakedevice import hierarchy, node
-from tests.support import FEED_445
+from tests.support import FEED_445_XML
 
-FIXTURE: str = FEED_445.read_text()
+FIXTURE: str = FEED_445_XML
 
 
 def test_parse_hierarchy_finds_both_cards_and_skips_sponsored() -> None:

@@ -1,20 +1,23 @@
 import itertools
+import os
 import shutil
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
+import igprofiles
 import pytest
 from devtools import new_profile
 from fastapi.testclient import TestClient
 from instadroid import adbcli, capture, config, db, device, diagnostics, tune, versioning
 
 from tests.deviceflows import connect_returns
+from tests.dockerhost import DockerHost
 from tests.fakeadb import FakeAdb
 from tests.fakedevice import FakeDevice
 from tests.feedclient import make_app
-from tests.profilecli import host_state
 from tests.support import V424
 
 _scratch_ids: Iterator[int] = itertools.count()
@@ -179,10 +182,9 @@ def poll_window(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def scraper_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDevice:
-    """For support.run_scraper: a scratch database and debug directory, and a fake device for whatever
+def scraper_cli(con: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDevice:
+    """For support.run_scraper: `con`'s database, a scratch debug directory, and a fake device for whatever
     connects."""
-    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "posts.sqlite"))
     monkeypatch.setattr(config, "DEBUG_DIR", tmp_path / "debug")
     fake: FakeDevice = FakeDevice({"home": ""}, "home")
     connect_returns(monkeypatch, fake)
@@ -190,19 +192,37 @@ def scraper_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDevice:
 
 
 @pytest.fixture
-def dev_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """new_profile's per-build directories, under the returned tmp_path/dev."""
-    dev: Path = tmp_path / "dev"
-
-    def dev_dir(build: str) -> Path:
-        return dev / build.split(".")[0]
-
-    monkeypatch.setattr(new_profile, "dev_dir", dev_dir)
-    return dev
+def docker_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DockerHost:
+    """docker and sudo stand-ins first on PATH, staged as a healthy host (tests/dockerhost.py), and
+    new_profile reading the host's free memory from it."""
+    host: DockerHost = DockerHost(tmp_path / "docker-host")
+    monkeypatch.setenv("PATH", f"{host.bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(new_profile, "MEMINFO", host.meminfo)
+    return host
 
 
 @pytest.fixture
-def ready_baseline(dev_dirs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A baseline on a healthy host, with new_profile's root and dev directories under tmp_path."""
+def dev_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """new_profile's repository root at tmp_path, so its per-build directories are under the returned one."""
     monkeypatch.setattr(new_profile, "ROOT", tmp_path)
-    monkeypatch.setattr(new_profile, "read_host_state", host_state)
+    return tmp_path / new_profile.DEV_SUBDIR
+
+
+@pytest.fixture
+def ready_baseline(dev_dirs: Path, docker_host: DockerHost) -> DockerHost:
+    """A baseline on a healthy host, with new_profile's root under tmp_path."""
+    return docker_host
+
+
+@pytest.fixture
+def scratch_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A directory ahead of app/igprofiles on the package's path: profiles written or forked there are
+    found and imported as igprofiles.vXYZ next to the real ones, and a new profile lands there."""
+    root: Path = tmp_path / "igprofiles"
+    root.mkdir()
+    monkeypatch.setattr(igprofiles, "__path__", [str(root), *igprofiles.__path__])
+    yield root
+    name: str
+    for name in [n for n in sys.modules if n.startswith("igprofiles.v")]:
+        if (sys.modules[name].__file__ or "").startswith(str(root)):
+            del sys.modules[name]

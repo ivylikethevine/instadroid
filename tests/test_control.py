@@ -1,6 +1,5 @@
 """Manual control of the poll loop (instadroid/control.py) and its feed-server endpoints."""
 
-import os
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
@@ -16,7 +15,7 @@ from shared.jsonvalues import JSON
 
 from tests.deviceflows import StopLoop, connect_raises, sleeps_then, stop_at_first_run
 from tests.feedclient import TOKEN, add_runs, bearer, make_app, run_ago
-from tests.support import json_body, json_object, record_run_ago
+from tests.support import backdate, json_body, json_object, record_run_ago
 
 
 @pytest.fixture
@@ -31,8 +30,7 @@ def test_lock_and_its_expiry(con: sqlite3.Connection, monkeypatch: pytest.Monkey
     assert not control.locked()
     control.set_lock(True)
     assert control.locked() and (config.CONTROL_DIR / "manual.lock").exists()
-    old: float = time.time() - 7 * 3600
-    os.utime(config.CONTROL_DIR / "manual.lock", (old, old))
+    backdate(config.CONTROL_DIR / "manual.lock", 7 / 24)
     assert not control.locked()  # forgotten: ignored
     monkeypatch.setattr(config, "LOCK_MAX_HOURS", 0)
     assert control.locked()  # 0 = a lock never expires
@@ -48,8 +46,7 @@ def test_a_hold_never_expires_and_unlock_clears_it(
     control.set_hold("RuntimeError(\"Instagram wants a human: 'Confirm it's you' screen\")")
     reason: str | None = control.hold_reason()
     assert control.locked() and reason is not None and "wants a human" in reason
-    old: float = time.time() - 7 * 24 * 3600
-    os.utime(config.CONTROL_DIR / "needs-human.hold", (old, old))
+    backdate(config.CONTROL_DIR / "needs-human.hold", 7)
     assert control.locked()  # a week old and still holding: no timer resumes it
     control.set_lock(False)  # unlock is the one way out
     assert not control.locked() and control.hold_reason() is None
@@ -222,8 +219,7 @@ def test_the_poll_loop_ignores_a_forgotten_lock_with_a_warning(
 ) -> None:
     monkeypatch.setattr(config, "LOCK_MAX_HOURS", 6)
     control.set_lock(True)
-    old: float = time.time() - 7 * 3600
-    os.utime(config.CONTROL_DIR / "manual.lock", (old, old))
+    backdate(config.CONTROL_DIR / "manual.lock", 7 / 24)
     sleeps: list[float] = []
     monkeypatch.setattr(time, "sleep", sleeps.append)
     control.wait_while_locked()

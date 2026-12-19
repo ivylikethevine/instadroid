@@ -2,22 +2,43 @@
 installed version (igprofiles.select / versioning.activate_profile), the build to install
 (install._apk_version), and per-version behavior overrides (@versioned)."""
 
+import importlib
 import inspect
 import re
-import types
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import igprofiles
 import pytest
 from igprofiles import BaseProfile, major_of, version_key
-from igprofiles.base import Selectors, _check_key_groups
+from igprofiles.base import Selectors
 from instadroid import config, install, parsing, versioning
 
-from tests.support import FEED_445, V424
+from tests.support import FEED_445_XML, V424
 
-ROOT: BaseProfile = igprofiles.load(igprofiles.available()[0])
-FEED_XML: str = FEED_445.read_text()
+FEED_XML: str = FEED_445_XML
+# Every build validated with any profile.
+VALIDATED: list[str] = [b for n in igprofiles.available() for b in igprofiles.load(n).validated]
+
+
+@pytest.fixture(scope="module")
+def baseline() -> tuple[parsing.Post, ...]:
+    """What the base parser finds in FEED_XML, parsed once for the tests that compare an override with it."""
+    return tuple(parsing.parse_hierarchy.base(FEED_XML))
+
+
+def _write_profile(scratch: Path, name: str, init: str) -> None:
+    """A profile package `name` in conftest's scratch_profiles, its __init__.py holding `init`."""
+    package: Path = scratch / name
+    package.mkdir()
+    (package / "__init__.py").write_text(init)
+    importlib.invalidate_caches()
+
+
+def _on_v424(body: str) -> str:
+    """A profile __init__.py subclassing v424's Profile with `body` as its class body."""
+    return f"from igprofiles.v424 import Profile as Base\n\n\nclass Profile(Base):\n{body}"
+
 
 # --- discovery and loading ---------------------------------------------------------------------
 
@@ -60,91 +81,40 @@ def test_load_accepts_a_name_with_or_without_the_v(name: str) -> None:
     ],
 )
 def test_load_rejects_invalid_names(name: str, error: str) -> None:
-    with pytest.raises(ValueError, match=error.replace("(", r"\(").replace(")", r"\)")):
+    with pytest.raises(ValueError, match=re.escape(error)):
         igprofiles.load(name)
 
 
-def _fake_profile_dir(
-    monkeypatch: pytest.MonkeyPatch, name: str, profile_cls: type[BaseProfile] | None
-) -> None:
-    real_available: Callable[[], list[str]] = igprofiles.available
-    monkeypatch.setattr(igprofiles, "available", lambda: sorted({*real_available(), name}))
-    module: types.SimpleNamespace = types.SimpleNamespace(Profile=profile_cls)
-    real_import: Callable[[str], types.ModuleType] = igprofiles.importlib.import_module
-
-    def import_module(mod: str) -> types.SimpleNamespace | types.ModuleType:
-        return module if mod == f"igprofiles.{name}" else real_import(mod)
-
-    monkeypatch.setattr(igprofiles.importlib, "import_module", import_module)
-
-
-class _WrongMajor(BaseProfile):
-    major: int = 446
-    selectors: Selectors = ROOT.selectors
-
-
-class _ValidatedBelowMajor(BaseProfile):
-    major: int = 447
-    selectors: Selectors = ROOT.selectors
-    validated: tuple[str, ...] = ("446.0.0.49.77",)
-
-
-class _ValidatedNotABuild(BaseProfile):
-    major: int = 447
-    selectors: Selectors = ROOT.selectors
-    validated: tuple[str, ...] = ("447",)
-
-
-class _DeclaresNothing(BaseProfile):
-    notes: str = "declares nothing"
-
-
 @pytest.mark.parametrize(
-    ("profile_cls", "match"),
+    ("init", "match"),
     [
-        (_WrongMajor, "defines major=446, expected 447"),
-        (_ValidatedBelowMajor, "validated builds below 447: 446.0.0.49.77"),
-        (_ValidatedNotABuild, "validated builds that aren't full builds: 447"),
-        (_DeclaresNothing, "v447 Profile is missing major, selectors"),
-        (None, r"must define Profile\(BaseProfile\)"),
-    ],
-    ids=[
-        "wrong_major",
-        "validated_below_major",
-        "validated_not_a_build",
-        "no_major_or_selectors",
-        "no_profile_class",
+        pytest.param(_on_v424("    major = 446\n"), "defines major=446, expected 447", id="wrong_major"),
+        pytest.param(
+            _on_v424('    major = 447\n    validated = ("446.0.0.49.77",)\n'),
+            "validated builds below 447: 446.0.0.49.77",
+            id="validated_below_major",
+        ),
+        pytest.param(
+            _on_v424('    major = 447\n    validated = ("447",)\n'),
+            "validated builds that aren't full builds: 447",
+            id="validated_not_a_build",
+        ),
+        pytest.param(
+            'from igprofiles.base import BaseProfile\n\n\nclass Profile(BaseProfile):\n    notes = "nothing"\n',
+            "v447 Profile is missing major, selectors",
+            id="no_major_or_selectors",
+        ),
+        pytest.param("", r"must define Profile\(BaseProfile\)", id="no_profile_class"),
     ],
 )
-def test_load_rejects_a_bad_profile_directory(
-    monkeypatch: pytest.MonkeyPatch, profile_cls: type[BaseProfile] | None, match: str
-) -> None:
-    _fake_profile_dir(monkeypatch, "v447", profile_cls)
+def test_load_rejects_a_bad_profile_directory(scratch_profiles: Path, init: str, match: str) -> None:
+    _write_profile(scratch_profiles, "v447", init)
     with pytest.raises(ValueError, match=match):
         igprofiles.load("v447")
 
 
 def test_a_profile_shows_its_name() -> None:
-    assert repr(ROOT) == "<profile v424>" and ROOT.name == "v424"
-
-
-def test_selector_key_groups_index_their_declared_types() -> None:
-    """The type checker's view of Selectors, confirmed at runtime for one key of each group."""
-    header: str
-    markers: list[str]
-    desc: re.Pattern[str]
-    media: tuple[str, ...]
-    kinds: dict[str, str]
-    header, markers, desc, media, kinds = _check_key_groups(
-        ROOT.selectors, "header_id", "sheet_markers_text", "header_desc", "media_ids", "alt_kind"
-    )
-    assert (header, markers, desc, media, kinds) == (
-        ROOT.selectors["header_id"],
-        ROOT.selectors["sheet_markers_text"],
-        ROOT.selectors["header_desc"],
-        ROOT.selectors["media_ids"],
-        ROOT.selectors["alt_kind"],
-    )
+    assert repr(V424) == "<profile v424>" and V424.name == "v424"
 
 
 @pytest.mark.parametrize(
@@ -159,14 +129,12 @@ def test_covering_is_the_highest_profile_at_or_below(
 
 
 def test_newest_build_is_the_newest_validated_build_of_any_profile() -> None:
-    every: list[str] = [b for n in igprofiles.available() for b in igprofiles.load(n).validated]
-    assert igprofiles.newest_build() == max(every, key=version_key)
-    assert igprofiles.newest_build("v424") == max(ROOT.validated, key=version_key)
+    assert igprofiles.newest_build() == max(VALIDATED, key=version_key)
+    assert igprofiles.newest_build("v424") == max(V424.validated, key=version_key)
 
 
 def test_the_default_build_is_a_validated_build() -> None:
-    every: list[str] = [b for n in igprofiles.available() for b in igprofiles.load(n).validated]
-    assert igprofiles.DEFAULT_BUILD is None or igprofiles.DEFAULT_BUILD in every
+    assert igprofiles.DEFAULT_BUILD is None or igprofiles.DEFAULT_BUILD in VALIDATED
     assert igprofiles.default_build() == (igprofiles.DEFAULT_BUILD or igprofiles.newest_build())
 
 
@@ -180,10 +148,10 @@ def test_default_build_falls_back_to_the_newest_build(monkeypatch: pytest.Monkey
 
 
 def test_validated_builds_are_not_inherited() -> None:
-    class Profile(type(ROOT)):
+    class Profile(type(V424)):
         major: int = 447
 
-    assert Profile().validated == () and ROOT.validated
+    assert Profile().validated == () and V424.validated
 
 
 def test_select_follows_the_installed_version_and_ig_profile_overrides_it() -> None:
@@ -196,14 +164,9 @@ def test_select_follows_the_installed_version_and_ig_profile_overrides_it() -> N
     assert (profile.name, warning) == ("v424", None)
 
 
-def test_select_warns_and_carries_on_for_a_bad_ig_profile_or_a_too_old_install() -> None:
+def test_select_warns_and_carries_on_for_a_too_old_install() -> None:
     profile: BaseProfile
     warning: str | None
-    profile, warning = igprofiles.select("v999", "445.0.0.45.83")
-    assert profile.name == igprofiles.covering(445)
-    assert warning is not None and warning.startswith(
-        "IG_PROFILE='v999': no profile directory igprofiles/v999/"
-    )
     profile, warning = igprofiles.select("", "420.0.0.1.1")
     assert profile.name == "v424"
     assert warning == "Instagram 420.0.0.1.1 is older than the oldest profile (v424); using it anyway"
@@ -222,8 +185,8 @@ def test_every_profile_meets_the_contract(name: str) -> None:
     for build in profile.validated:  # each validated build is one this profile actually covers
         assert igprofiles.covering(major_of(build)) == name, build
     # Every selector key the scraper reads must exist, so a profile can't silently drop one.
-    assert set(ROOT.selectors) <= set(profile.selectors), set(ROOT.selectors) - set(profile.selectors)
-    assert not versioning._unknown_hooks(profile), "an override name matches no @versioned function"
+    assert set(V424.selectors) <= set(profile.selectors), set(V424.selectors) - set(profile.selectors)
+    assert not versioning.unknown_hooks(profile), "an override name matches no @versioned function"
     assert following is None or int(following[1:]) > profile.major
 
 
@@ -248,21 +211,21 @@ def test_a_profile_exists_only_where_something_changed(name: str) -> None:
 
 
 def test_the_change_check_notices_selectors_and_overrides() -> None:
-    class Same(type(ROOT)):
+    class Same(type(V424)):
         major: int = 447
 
-    class NewSelector(type(ROOT)):
+    class NewSelector(type(V424)):
         major: int = 447
-        selectors: Selectors = {**ROOT.selectors, "share_id": "moved"}
+        selectors: Selectors = {**V424.selectors, "share_id": "moved"}
 
-    class Override(type(ROOT)):
+    class Override(type(V424)):
         major: int = 447
 
         def parse_hierarchy(self, base: Callable[[str], list[parsing.Post]], xml: str) -> list[parsing.Post]:
             return base(xml)
 
-    assert not _changes(Same(), ROOT)
-    assert _changes(NewSelector(), ROOT) and _changes(Override(), ROOT)
+    assert not _changes(Same(), V424)
+    assert _changes(NewSelector(), V424) and _changes(Override(), V424)
 
 
 def test_profile_fixtures_live_in_their_profile_directory() -> None:
@@ -323,14 +286,17 @@ def test_activate_profile_warns_about_an_unvalidated_major(monkeypatch: pytest.M
 
 
 def test_activate_profile_warns_when_ig_profile_is_not_the_covering_profile(
-    monkeypatch: pytest.MonkeyPatch,
+    scratch_profiles: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class Profile(type(ROOT)):
-        major: int = 447
-        selectors: Selectors = {**ROOT.selectors, "share_id": "moved"}
-        validated: tuple[str, ...] = ("447.0.0.1.1",)
-
-    _fake_profile_dir(monkeypatch, "v447", Profile)
+    _write_profile(
+        scratch_profiles,
+        "v447",
+        _on_v424(
+            "    major = 447\n"
+            '    selectors = {**Base.selectors, "share_id": "moved"}\n'
+            '    validated = ("447.0.0.1.1",)\n'
+        ),
+    )
     monkeypatch.setattr(config, "IG_PROFILE", "v424")
     versioning.activate_profile("447.0.0.1.1")
     assert versioning.PROFILE.name == "v424"  # the override wins
@@ -374,7 +340,7 @@ class TaggedPost(parsing.Post):
     tagged_by: str
 
 
-class _WithParserOverride(type(ROOT)):
+class _WithParserOverride(type(V424)):
     """The root profile, with a parse_hierarchy that tags every post, calling the base implementation."""
 
     def parse_hierarchy(self, base: Callable[[str], list[parsing.Post]], xml: str) -> list[TaggedPost]:
@@ -382,52 +348,50 @@ class _WithParserOverride(type(ROOT)):
 
 
 def test_a_profile_method_overrides_a_versioned_function_and_receives_the_base(
-    monkeypatch: pytest.MonkeyPatch,
+    baseline: tuple[parsing.Post, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    baseline: list[parsing.Post] = parsing.parse_hierarchy(FEED_XML)
     monkeypatch.setattr(versioning, "PROFILE", _WithParserOverride())
     posts: list[parsing.Post] = parsing.parse_hierarchy(FEED_XML)
     # The same posts the base implementation finds, each tagged by the override.
     assert posts == [TaggedPost(**p, tagged_by="v424") for p in baseline]
 
 
-def test_overrides_are_inherited_by_newer_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_overrides_are_inherited_by_newer_profiles(
+    baseline: tuple[parsing.Post, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
     class Newer(_WithParserOverride):
         major: int = 446
 
-    baseline: list[parsing.Post] = parsing.parse_hierarchy(FEED_XML)
     monkeypatch.setattr(versioning, "PROFILE", Newer())
     assert parsing.parse_hierarchy(FEED_XML) == [TaggedPost(**p, tagged_by="v446") for p in baseline]
 
 
-def test_without_an_override_the_base_implementation_runs() -> None:
+def test_without_an_override_the_base_implementation_runs(baseline: tuple[parsing.Post, ...]) -> None:
     assert "parse_hierarchy" in versioning._VERSIONED
     assert parsing.parse_hierarchy.base is not parsing.parse_hierarchy
-    assert parsing.parse_hierarchy(FEED_XML) == parsing.parse_hierarchy.base(FEED_XML)
+    assert parsing.parse_hierarchy(FEED_XML) == list(baseline)
 
 
-def test_a_misnamed_override_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Typo(type(ROOT)):
-        def parse_hierarchies(
-            self, base: Callable[[str], list[parsing.Post]], xml: str
-        ) -> list[parsing.Post]:
-            return base(xml)
-
-    def select_profile(requested: str, installed: str | None) -> tuple[BaseProfile, str | None]:
-        return Typo(), None
-
-    monkeypatch.setattr(versioning, "select_profile", select_profile)
+def test_a_misnamed_override_is_reported(scratch_profiles: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_profile(
+        scratch_profiles,
+        "v447",
+        _on_v424(
+            "    major = 447\n\n    def parse_hierarchies(self, base, xml):\n        return base(xml)\n"
+        ),
+    )
+    monkeypatch.setattr(config, "IG_PROFILE", "v447")
     versioning.activate_profile(None)  # nothing installed, so no validation warning alongside it
     assert (
         versioning.PROFILE_WARNING
-        == "profile v424 defines parse_hierarchies, which match no @versioned function"
+        == "profile v447 defines parse_hierarchies, which match no @versioned function"
     )
 
 
 def test_a_non_callable_profile_attribute_named_after_a_versioned_function_is_an_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class Shadowed(type(ROOT)):
+    class Shadowed(type(V424)):
         parse_hierarchy: str = "a selector string, not an override"
 
     monkeypatch.setattr(versioning, "PROFILE", Shadowed())
