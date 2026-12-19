@@ -9,13 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from shared import sqlrows
+from shared.search import fts_query
 from shared.sqlrows import SqlValue
 
 from . import settings
 
 type EtagPart = SqlValue | tuple[SqlValue, ...]  # what an ETag is computed over
 
-MAX_SEARCH_WORDS: int = 32  # FTS5 caps an expression's size; words past this are ignored
 # A post's place in a feed: when it was posted, else when it was saved. The scraper's posts_sort_at
 # indexes (instadroid/db.py) are on this same expression, which SQLite has to match to use them.
 SORT_AT: str = "COALESCE(posted_at, scraped_at)"
@@ -133,14 +133,6 @@ def posts(con: sqlite3.Connection, where: PostFilter, requested: int) -> list[sq
         f"SELECT * FROM posts{sql} ORDER BY {SORT_AT} DESC LIMIT ?",
         (*args, limit(requested)),
     )
-
-
-def fts_query(q: str) -> str:
-    """A person's search text as an FTS5 query that can't be a syntax error: each word quoted, so
-    nothing in it is an operator, and matched as a prefix; every word must match. "" for blank text.
-    NUL goes first since FTS5 would stop reading the query there, inside an open quote."""
-    words: list[str] = q.replace("\x00", " ").split()[:MAX_SEARCH_WORDS]
-    return " ".join('"' + word.replace('"', '""') + '"*' for word in words)
 
 
 def archive_page(

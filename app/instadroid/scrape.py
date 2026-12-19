@@ -169,7 +169,7 @@ def _refresh_request(entry: str) -> urllib.request.Request:
     return common.web_request(url, method)
 
 
-def _ping_readers(new_posts: int, new_stories: int) -> str | None:
+def ping_readers(new_posts: int, new_stories: int) -> str | None:
     """Request each READER_REFRESH_URLS entry after a run that stored something new, so the readers
     fetch immediately instead of waiting out their own poll intervals. No-op when none is set or nothing
     new was stored. Best-effort like device.force_stop(): returns the failures as one short error string
@@ -612,7 +612,7 @@ def _finish_run(
     # Leave the app in a natural state (scrape_once() force-stops it right after)
     d.press("home")
     push_error: str | None
-    if push_error := _ping_readers(run.new, new_stories):
+    if push_error := ping_readers(run.new, new_stories):
         common.warn(push_error, "")  # send_best_effort() logged it
     if versioning.PROFILE_WARNING:  # read at the end: an auto-install mid-run re-resolves the profile
         common.warn(versioning.PROFILE_WARNING, "")

@@ -1,3 +1,5 @@
+"""Database backups (instadroid/backup.py): consistent copies, their interval, and how many are kept."""
+
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -6,13 +8,12 @@ from pathlib import Path
 import pytest
 from instadroid import backup, config
 
-from tests.support import insert_post
+from tests.support import insert_post, sql_strs
 
 
 @pytest.fixture
-def con(con: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> sqlite3.Connection:
-    """conftest's database, holding one post, with backups under tmp_path."""
-    monkeypatch.setattr(config, "BACKUP_DIR", str(tmp_path / "backups"))
+def con(con: sqlite3.Connection) -> sqlite3.Connection:
+    """conftest's database, holding one post (backups go to conftest's throwaway BACKUP_DIR)."""
     insert_post(con, "p1", username="someone")
     return con
 
@@ -25,7 +26,7 @@ def test_a_backup_is_a_consistent_copy(con: sqlite3.Connection) -> None:
     assert path is not None and path.name == "posts-20260914T120000Z.sqlite"
     copy: sqlite3.Connection
     with closing(sqlite3.connect(path)) as copy:
-        assert copy.execute("SELECT id FROM posts").fetchall() == [("p1",)]
+        assert sql_strs(copy.execute("SELECT id FROM posts")) == ["p1"]
     assert not list(path.parent.glob("*.part"))
 
 
@@ -61,7 +62,6 @@ def test_zero_hours_disables_automatic_backups(
 
 def test_backups_ignore_files_that_are_not_timestamped_backups(con: sqlite3.Connection) -> None:
     directory: Path = Path(config.BACKUP_DIR)
-    directory.mkdir()
     (directory / "posts-manual-copy.sqlite").write_bytes(b"")  # e.g. copied there by hand
     assert backup.backups() == []
     taken: Path | None = backup.backup_database(con, force=True, now=NOW)

@@ -2,7 +2,6 @@
 
 import sqlite3
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import NoReturn, TypedDict, Unpack
 
 import pytest
@@ -10,37 +9,17 @@ from instadroid import config, db, parsing, retention
 from shared import sqlrows
 from shared.sqlrows import SqlValue
 
-from tests.support import fetch_row, insert_post, sql_column
-
-
-def _legacy_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, columns: str = "") -> sqlite3.Connection:
-    """A pre-migration database (no posted_at/updated_at columns, unless given in `columns`) at
-    config.DB_PATH, open for seeding."""
-    media: Path = tmp_path / "media"
-    media.mkdir()
-    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "posts.sqlite"))
-    monkeypatch.setattr(config, "MEDIA_DIR", media)
-    con: sqlite3.Connection = sqlite3.connect(tmp_path / "posts.sqlite")
-    con.execute(
-        f"""CREATE TABLE posts (
-            id TEXT PRIMARY KEY, username TEXT NOT NULL, kind TEXT, posted_date TEXT,
-            caption TEXT, media_file TEXT, scraped_at TEXT NOT NULL,
-            hash TEXT, url TEXT, place TEXT{columns}
-        )"""
-    )
-    return con
-
-
-def _reopen_at(con: sqlite3.Connection, version: int) -> sqlite3.Connection:
-    """Close `con` as a database that has run `version` migrations, and open it again."""
-    con.execute(f"PRAGMA user_version = {version}")
-    con.commit()
-    con.close()
-    return db.db_init()
-
-
-def _fully_migrated(con: sqlite3.Connection) -> bool:
-    return sqlrows.scalar(con.execute("PRAGMA user_version")) == len(db.MIGRATIONS)
+from tests.support import (
+    fetch_row,
+    fully_migrated,
+    insert_post,
+    insert_slide,
+    legacy_db,
+    post_row,
+    record_run_ago,
+    reopen_at,
+    sql_column,
+)
 
 
 def test_merge_bumps_updated_at_without_touching_scraped_at(
@@ -54,7 +33,7 @@ def test_merge_bumps_updated_at_without_touching_scraped_at(
         caption="Photo 1 of 2 by Club, 5 likes", now=seen, days_old=0,
     )  # fmt: skip
 
-    existing: sqlite3.Row = fetch_row(con.execute("SELECT * FROM posts WHERE id='h1'"))
+    existing: sqlite3.Row = post_row(con, "h1")
     now: datetime = datetime.now(UTC)
     merged: db.StoredPost
     media_to_drop: str | None
@@ -62,7 +41,7 @@ def test_merge_bumps_updated_at_without_touching_scraped_at(
     db.write_merged(con, "h1", merged)
     con.commit()
 
-    row: sqlite3.Row = fetch_row(con.execute("SELECT * FROM posts WHERE id=?", (merged["id"],)))
+    row: sqlite3.Row = post_row(con, merged["id"])
     assert row["caption"] == "The real caption"
     assert row["scraped_at"] == seen.isoformat()  # unchanged: still when it was first seen
     assert row["updated_at"] == now.isoformat()  # changed: this is when the content changed
@@ -109,7 +88,7 @@ def test_merge_keeps_the_first_seen_instagram_version(
         " VALUES ('h1','club','Reel by Club',?,'h1',?,'400.0.0.1.1')",
         (ts, ts),
     )
-    existing: sqlite3.Row = fetch_row(con.execute("SELECT * FROM posts WHERE id='h1'"))
+    existing: sqlite3.Row = post_row(con, "h1")
     candidate: db.PostRow = _candidate(kind="video", posted_date="1 day ago", ig_version="445.0.0.45.83")
     merged: db.StoredPost
     _: str | None
@@ -121,29 +100,26 @@ def test_merge_keeps_the_first_seen_instagram_version(
     )
 
 
-def test_db_init_backfills_updated_at_for_rows_from_before_the_column_existed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    con: sqlite3.Connection = _legacy_db(tmp_path, monkeypatch, ", posted_at TEXT")
+@pytest.mark.usefixtures("db_paths")
+def test_db_init_backfills_updated_at_for_rows_from_before_the_column_existed() -> None:
+    con: sqlite3.Connection = legacy_db(", posted_at TEXT")
     scraped_at: str = datetime.now(UTC).isoformat()
     con.execute(
         "INSERT INTO posts VALUES ('h1','u','photo','x','cap',NULL,?,'h1',NULL,NULL,?)",
         (scraped_at, scraped_at),
     )
 
-    con = _reopen_at(con, 1)  # already past the one-time dedupe migration
+    con = reopen_at(con, db.migrate_accounts)  # already past the one-time dedupe migration
 
-    row: sqlite3.Row = fetch_row(con.execute("SELECT updated_at FROM posts WHERE id='h1'"))
-    assert row["updated_at"] == scraped_at
+    assert post_row(con, "h1")["updated_at"] == scraped_at
 
 
-def test_db_init_migration_merges_legacy_duplicate_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.usefixtures("db_paths")
+def test_db_init_migration_merges_legacy_duplicate_rows() -> None:
     # Simulate a pre-migration DB (no posted_at column) with the exact bug pattern seen in
     # production: the same post stored twice because one pass identified it from a weak
     # media-description caption before the real caption had rendered.
-    con: sqlite3.Connection = _legacy_db(tmp_path, monkeypatch)
+    con: sqlite3.Connection = legacy_db()
     (config.MEDIA_DIR / "weakhash.jpg").write_bytes(b"x")
     now: str = datetime.now(UTC).isoformat()
     con.execute(
@@ -161,18 +137,17 @@ def test_db_init_migration_merges_legacy_duplicate_rows(
 
     con = db.db_init()  # runs the one-time dedupe migration
 
-    posts: list[sqlite3.Row] = con.execute("SELECT id, caption, media_file FROM posts").fetchall()
+    posts: list[sqlite3.Row] = sqlrows.fetch_all(con.execute("SELECT id, caption, media_file FROM posts"))
     assert len(posts) == 1
     assert posts[0]["caption"] == "Attendance check! see you there"
     assert posts[0]["media_file"] == "weakhash.jpg"  # the only crop that exists is kept
 
 
-def test_db_init_migration_skips_a_row_it_already_merged_away(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.usefixtures("db_paths")
+def test_db_init_migration_skips_a_row_it_already_merged_away() -> None:
     # The permalink row is scraped first, so the merge keeps its id and deletes the hash-id duplicate;
     # when the loop then reaches the duplicate's id, the row is gone and is skipped, not crashed on.
-    con: sqlite3.Connection = _legacy_db(tmp_path, monkeypatch)
+    con: sqlite3.Connection = legacy_db()
     now: datetime = datetime.now(UTC)
     con.execute(
         "INSERT INTO posts VALUES ('ABC','club','photo','3 days ago','Same caption',NULL,?,"
@@ -189,13 +164,14 @@ def test_db_init_migration_skips_a_row_it_already_merged_away(
     con = db.db_init()
 
     assert sql_column(con.execute("SELECT id FROM posts")) == ["ABC"]
-    assert _fully_migrated(con)
+    assert fully_migrated(con)
 
 
+@pytest.mark.usefixtures("db_paths")
 def test_db_init_migration_skips_a_row_the_merge_raises_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    con: sqlite3.Connection = _legacy_db(tmp_path, monkeypatch)
+    con: sqlite3.Connection = legacy_db()
     con.execute(
         "INSERT INTO posts VALUES ('odd','u','photo','2 days ago','cap',NULL,?,'odd',NULL,NULL)",
         (datetime.now(UTC).isoformat(),),
@@ -218,7 +194,7 @@ def test_db_init_migration_skips_a_row_the_merge_raises_on(
 
     assert sql_column(con.execute("SELECT id FROM posts")) == ["odd"]
     assert "WARN: dedupe migration skipped row 'odd': RuntimeError(" in capsys.readouterr().out
-    assert _fully_migrated(con)
+    assert fully_migrated(con)
 
 
 def test_accounts_backfill_skips_a_username_the_insert_rejects(
@@ -231,23 +207,23 @@ def test_accounts_backfill_skips_a_username_the_insert_rejects(
         " BEGIN SELECT RAISE(ABORT, 'no such account'); END"
     )
 
-    con = _reopen_at(con, 1)  # back to before the accounts backfill
+    con = reopen_at(con, db.migrate_accounts)
 
     assert sql_column(con.execute("SELECT username FROM accounts ORDER BY username")) == ["fine"]
     assert "WARN: accounts backfill skipped 'cursed': IntegrityError(" in capsys.readouterr().out
-    assert _fully_migrated(con)
+    assert fully_migrated(con)
 
 
 def test_migration_drops_the_stories_expiry_column(con: sqlite3.Connection) -> None:
     con.execute("ALTER TABLE stories ADD COLUMN expires_at TEXT")  # what db_init() created before v3
     con.execute("CREATE INDEX stories_expires_at ON stories(expires_at)")
 
-    con = _reopen_at(con, 2)
+    con = reopen_at(con, db.migrate_story_retention)
 
     columns: list[SqlValue] = sql_column(con.execute("SELECT name FROM pragma_table_info('stories')"))
     assert "expires_at" not in columns
     assert not sql_column(con.execute("SELECT name FROM sqlite_master WHERE name='stories_expires_at'"))
-    assert _fully_migrated(con)
+    assert fully_migrated(con)
 
 
 @pytest.mark.parametrize(
@@ -261,20 +237,20 @@ def test_merge_keeps_the_stored_crop_and_drops_a_second_one(
         con, "h1", kind="carousel", posted_date="3 days ago", caption="Real caption", days_old=0,
         media_file=stored_media, media=None,
     )  # fmt: skip
-    existing: sqlite3.Row = fetch_row(con.execute("SELECT * FROM posts WHERE id='h1'"))
     merged: db.StoredPost
     media_to_drop: str | None
-    merged, media_to_drop = db.merged_fields(existing, _candidate(media_file="h2.jpg"), datetime.now(UTC))
+    merged, media_to_drop = db.merged_fields(
+        post_row(con, "h1"), _candidate(media_file="h2.jpg"), datetime.now(UTC)
+    )
     assert (merged["media_file"], media_to_drop) == (kept, dropped)
 
 
 def test_write_merged_replaces_a_hash_id_row_with_the_permalink_one(con: sqlite3.Connection) -> None:
     insert_post(con, "h1", kind="carousel", posted_date="3 days ago", caption="Real caption", days_old=0)
-    existing: sqlite3.Row = fetch_row(con.execute("SELECT * FROM posts WHERE id='h1'"))
     merged: db.StoredPost
     _: str | None
     merged, _ = db.merged_fields(
-        existing, _candidate(id="ABC", url="https://www.instagram.com/p/ABC/"), datetime.now(UTC)
+        post_row(con, "h1"), _candidate(id="ABC", url="https://www.instagram.com/p/ABC/"), datetime.now(UTC)
     )
     assert merged["id"] == "ABC"  # a permalink id wins over a hash id
     db.write_merged(con, "h1", merged)
@@ -307,24 +283,15 @@ def test_record_run_writes_a_row(con: sqlite3.Connection) -> None:
     ids=["link-failures", "new-stories", "selector-drift", "warning"],
 )
 def test_record_run_stores_its_stats(con: sqlite3.Connection, stats: db.RunMetrics) -> None:
-    started: str = datetime.now(UTC).isoformat()
-    finished: str = (datetime.now(UTC) + timedelta(minutes=2)).isoformat()
-
-    db.record_run(con, started, finished, 1, None, {}, **stats)
+    record_run_ago(con, 0, **stats)
 
     row: sqlite3.Row = fetch_row(con.execute("SELECT * FROM runs"))
     assert {key: sqlrows.cell(row, key) for key in stats} == stats
 
 
-def test_db_init_creates_an_empty_stories_table(con: sqlite3.Connection) -> None:
-    assert sqlrows.scalar(con.execute("SELECT COUNT(*) FROM stories")) == 0
-    db.db_init()  # re-run must be a no-op, not a crash
-
-
-def test_db_init_migration_skips_a_corrupt_row_instead_of_crashing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    con: sqlite3.Connection = _legacy_db(tmp_path, monkeypatch)
+@pytest.mark.usefixtures("db_paths")
+def test_db_init_migration_skips_a_corrupt_row_instead_of_crashing() -> None:
+    con: sqlite3.Connection = legacy_db()
     # One row with an unparseable scraped_at (e.g. hand-edited or corrupted), one normal row.
     con.execute(
         "INSERT INTO posts VALUES ('bad','u','photo','2 days ago','cap',NULL,'not-a-timestamp',"
@@ -339,8 +306,7 @@ def test_db_init_migration_skips_a_corrupt_row_instead_of_crashing(
 
     con = db.db_init()  # must not raise, and must not loop forever on the corrupt row
 
-    # dedupe (v1), accounts backfill (v2), story-retention cleanup (v3), media_post index (v4), rehash (v5)
-    assert _fully_migrated(con)
+    assert fully_migrated(con)
     ids: set[SqlValue] = set(sql_column(con.execute("SELECT id FROM posts")))
     assert ids == {"bad", "good"}  # the corrupt row is left alone, not dropped or crashed on
 
@@ -348,19 +314,18 @@ def test_db_init_migration_skips_a_corrupt_row_instead_of_crashing(
     db.db_init()
 
 
-def test_migration_backfills_an_accounts_row_for_every_existing_username(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    con: sqlite3.Connection = _legacy_db(tmp_path, monkeypatch, ", posted_at TEXT, updated_at TEXT")
+@pytest.mark.usefixtures("db_paths")
+def test_migration_backfills_an_accounts_row_for_every_existing_username() -> None:
+    con: sqlite3.Connection = legacy_db(", posted_at TEXT, updated_at TEXT")
     now: str = datetime.now(UTC).isoformat()
     con.execute(
         "INSERT INTO posts VALUES ('h1','club','photo','x','cap','h1.jpg',?,'h1',NULL,NULL,?,?)",
         (now, now, now),
     )
 
-    con = _reopen_at(con, 1)  # already past the dedupe migration
+    con = reopen_at(con, db.migrate_accounts)  # already past the dedupe migration
 
-    assert _fully_migrated(con)  # accounts backfill (v2) and every later one
+    assert fully_migrated(con)  # the accounts backfill and every later one
     assert sqlrows.scalar(con.execute("SELECT username FROM accounts WHERE username='club'")) == "club"
     # media_file / the media table are untouched: no backfill needed there.
     assert sqlrows.scalar(con.execute("SELECT media_file FROM posts WHERE id='h1'")) == "h1.jpg"
@@ -372,9 +337,9 @@ def test_migration_backfills_an_accounts_row_for_every_existing_username(
 def test_migration_drops_the_redundant_media_post_index(con: sqlite3.Connection) -> None:
     con.execute("CREATE INDEX media_post ON media(post_id)")  # what db_init() created before v4
 
-    con = _reopen_at(con, 3)
+    con = reopen_at(con, db.migrate_drop_media_post_index)
 
-    assert _fully_migrated(con)
+    assert fully_migrated(con)
     assert not sql_column(con.execute("SELECT name FROM sqlite_master WHERE name='media_post'"))
 
 
@@ -401,9 +366,9 @@ def test_rehash_migration_skips_a_row_without_an_id(con: sqlite3.Connection) -> 
         "INSERT INTO posts (id, username, caption, scraped_at, hash) VALUES (NULL, 'u', 'cap', 'x', 'old')"
     )
 
-    con = _reopen_at(con, 4)
+    con = reopen_at(con, db.migrate_rehash)
 
-    assert _fully_migrated(con)
+    assert fully_migrated(con)
     assert sql_column(con.execute("SELECT hash FROM posts WHERE id IS NULL")) == ["old"]
 
 
@@ -413,18 +378,14 @@ def test_migration_rehashes_stored_posts_to_the_current_post_key(con: sqlite3.Co
     insert_post(con, "captioned", caption="First line here\nsecond", h="old1")
     insert_post(con, "weak", caption="Photo 2 of 5 by U, 9 likes", h="old2")
 
-    con = _reopen_at(con, 4)
+    con = reopen_at(con, db.migrate_rehash)
 
-    assert _fully_migrated(con)
-    card: parsing.Post = parsing._new_post("u", "photo", "", "", 0)
+    assert fully_migrated(con)
+    card: parsing.Post = parsing.new_post("u", "photo", "", "", 0)
     card["caption"] = "First line here…"  # the same post, seen truncated
-    assert db.stored_post(fetch_row(con.execute("SELECT * FROM posts WHERE id='captioned'")))[
-        "hash"
-    ] == parsing.post_id(card)
+    assert db.stored_post(post_row(con, "captioned"))["hash"] == parsing.post_id(card)
     card["caption"], card["alt"] = "", "Photo 1 of 5 by U, 12 likes, 3 comments"
-    assert db.stored_post(fetch_row(con.execute("SELECT * FROM posts WHERE id='weak'")))[
-        "hash"
-    ] == parsing.post_id(card)
+    assert db.stored_post(post_row(con, "weak"))["hash"] == parsing.post_id(card)
 
 
 def test_merge_accounts_repoints_posts_and_drops_old_account_row(
@@ -459,8 +420,7 @@ def test_merge_accounts_is_a_noop_for_the_same_username(
 def test_rename_account_keeps_the_allowlist_in_sync(
     con: sqlite3.Connection, followed: str, after: str
 ) -> None:
-    con.execute("INSERT INTO following (username, updated_at) VALUES (?, '2020-01-01')", (followed,))
-    con.commit()
+    db.store_following(con, [followed])
 
     db.rename_account(con, "old_handle", "new_handle")
 
@@ -477,7 +437,7 @@ def test_needs_avatar_refresh(
 ) -> None:
     monkeypatch.setattr(config, "AVATAR_REFRESH_DAYS", 14)
     if captured_days_ago is None:
-        con.execute("INSERT INTO accounts (username) VALUES ('u')")
+        db.upsert_account(con, "u")
     else:
         captured: str = (datetime.now(UTC) - timedelta(days=captured_days_ago)).isoformat()
         con.execute(
@@ -545,7 +505,7 @@ def test_the_dateless_match_looks_back_retain_days(
 
 def test_a_merge_keeps_the_hash_of_each_caption_form(con: sqlite3.Connection) -> None:
     insert_post(con, "h1", caption=LONG)
-    existing: sqlite3.Row = fetch_row(con.execute("SELECT * FROM posts WHERE id='h1'"))
+    existing: sqlite3.Row = post_row(con, "h1")
     now: datetime = datetime.now(UTC)
     assert db.merged_fields(existing, _candidate(), now)[0]["alt_hash"] == "h1"
     assert db.merged_fields(existing, _candidate(alt_hash="h3"), now)[0]["alt_hash"] == "h3"
@@ -556,24 +516,25 @@ def test_remember_hash_keeps_the_hash_it_replaces(con: sqlite3.Connection) -> No
     insert_post(con, "p", caption=LONG, h="collapsed", dated=False)
     db.remember_hash(con, "p", "expanded")
     db.remember_hash(con, "p", "expanded")  # seen that way again: nothing to remember
-    row: sqlite3.Row = fetch_row(con.execute("SELECT hash, alt_hash FROM posts WHERE id='p'"))
+    row: sqlite3.Row = post_row(con, "p")
     assert (row["hash"], row["alt_hash"]) == ("expanded", "collapsed")
 
 
 def test_migration_fills_the_alt_hash_of_a_row_last_seen_collapsed(con: sqlite3.Connection) -> None:
-    card: parsing.Post = parsing._new_post("u", "photo", "", "", 0)
+    card: parsing.Post = parsing.new_post("u", "photo", "", "", 0)
     card["caption"] = LONG
     expanded: str = parsing.post_id(card)
     insert_post(con, "collapsed", caption=LONG, h="its-collapsed-key")
     insert_post(con, "expanded", caption=LONG, h=expanded)
 
-    con = _reopen_at(con, 5)
+    con = reopen_at(con, db.migrate_alt_hash)
 
-    assert _fully_migrated(con)
-    assert dict(con.execute("SELECT id, alt_hash FROM posts").fetchall()) == {
-        "collapsed": expanded,
-        "expanded": None,
+    assert fully_migrated(con)
+    alt_hashes: dict[str, SqlValue] = {
+        sqlrows.must_str(r, "id"): sqlrows.cell(r, "alt_hash")
+        for r in sqlrows.fetch_all(con.execute("SELECT id, alt_hash FROM posts"))
     }
+    assert alt_hashes == {"collapsed": expanded, "expanded": None}
 
 
 def test_migration_merges_a_dateless_twin_into_its_permalink_row(con: sqlite3.Connection) -> None:
@@ -587,13 +548,12 @@ def test_migration_merges_a_dateless_twin_into_its_permalink_row(con: sqlite3.Co
         caption="A different caption, also long enough to be compared with the others",
         dated=False,
     )
-    (config.MEDIA_DIR / "twin_1.webp").write_bytes(b"x")
-    con.execute("INSERT INTO media (post_id, idx, file) VALUES ('twin', 1, 'twin_1.webp')")
+    insert_slide(con, "twin", 1, "twin_1.webp")
 
-    con = _reopen_at(con, 6)
+    con = reopen_at(con, db.migrate_merge_twins)
 
     assert sql_column(con.execute("SELECT id FROM posts ORDER BY id")) == ["ABC", "other"]
-    kept: sqlite3.Row = fetch_row(con.execute("SELECT * FROM posts WHERE id='ABC'"))
+    kept: sqlite3.Row = post_row(con, "ABC")
     assert (kept["media_file"], kept["hash"], kept["alt_hash"]) == ("ABC.webp", "twin", "k1")
     assert kept["updated_at"] > kept["scraped_at"]  # the feed's ETag moves: an entry went away
     retention.prune_old_posts(con)  # the next run's orphan sweep takes the twin's crops
@@ -604,10 +564,9 @@ def test_migration_merges_a_dateless_twin_into_its_permalink_row(con: sqlite3.Co
 def test_twin_merge_keeps_the_twins_media_when_the_other_row_has_none(con: sqlite3.Connection) -> None:
     insert_post(con, "ABC", caption=LONG, url="https://www.instagram.com/p/ABC/")
     insert_post(con, "twin", caption=LONG, media_file="twin.webp", dated=False)
-    (config.MEDIA_DIR / "twin_1.webp").write_bytes(b"x")
-    con.execute("INSERT INTO media (post_id, idx, file) VALUES ('twin', 1, 'twin_1.webp')")
+    insert_slide(con, "twin", 1, "twin_1.webp")
 
-    con = _reopen_at(con, 6)
+    con = reopen_at(con, db.migrate_merge_twins)
 
     assert sql_column(con.execute("SELECT media_file FROM posts")) == ["twin.webp"]
     assert sql_column(con.execute("SELECT post_id || '/' || file FROM media")) == ["ABC/twin_1.webp"]
@@ -624,8 +583,8 @@ def test_twin_merge_skips_a_row_the_merge_raises_on(
         raise RuntimeError("something this row does that nothing anticipated")
 
     monkeypatch.setattr(db, "merged_fields", unexpected)
-    con = _reopen_at(con, 6)
+    con = reopen_at(con, db.migrate_merge_twins)
 
     assert sql_column(con.execute("SELECT id FROM posts ORDER BY id")) == ["ABC", "twin"]
     assert "WARN: twin-merge migration skipped row 'twin': RuntimeError(" in capsys.readouterr().out
-    assert _fully_migrated(con)
+    assert fully_migrated(con)

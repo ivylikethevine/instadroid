@@ -1,16 +1,21 @@
 """/status: the plain-HTML page of recent runs, the device and per-account totals."""
 
+import os
 import re
+import shutil
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from fastapi.testclient import TestClient
 from httpx2 import Response
+from instadroid import config, db
 from shared import control as files
-from shared.errors import short_error
 
-from tests.feedclient import DEVICE_COLUMNS, add_runs, feed_sql, make_app
+from tests.feedclient import add_runs, make_app, run_ago
+from tests.support import insert_story, record_run_ago
 
 
 def test_status_page_with_no_runs_yet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -23,21 +28,15 @@ def test_status_page_with_no_runs_yet(tmp_path: Path, monkeypatch: pytest.Monkey
 
 def test_status_page_shows_latest_ok_run_and_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client: TestClient = make_app(tmp_path, monkeypatch)
-    now: datetime = datetime.now(UTC)
     add_runs(
         tmp_path,
         [
-            {
-                "started_at": (now - timedelta(minutes=2)).isoformat(),
-                "finished_at": now.isoformat(),
-                "new_posts": 2,
-                "error": None,
-                "android_release": "13",
-                "android_sdk": "33",
-                "device_product": "redroid_x86_64",
-            }
+            run_ago(
+                2, duration=2, new_posts=2, error=None,
+                android_release="13", android_sdk="33", device_product="redroid_x86_64",
+            )
         ],
-    )
+    )  # fmt: skip
 
     body: str = client.get("/status").text
     assert "Android 13" in body
@@ -91,63 +90,16 @@ def test_status_page_shows_the_manual_lock(tmp_path: Path, monkeypatch: pytest.M
     assert "control('DELETE', '/control/lock')\">Unlock</button>" in body
 
 
-def test_short_error_truncates_multiline_stack_traces() -> None:
-    assert short_error("RuntimeError('simple')") == "RuntimeError('simple')"
-    multiline: str = "LaunchUiAutomationError('boom', 'a huge\nmulti-line\njava stack trace')"
-    result: str = short_error(multiline)
-    assert "\n" not in result
-    assert result.startswith("LaunchUiAutomationError")
-    long_one_liner: str = "x" * 200
-    assert short_error(long_one_liner) == "x" * 139 + "…"
-    assert short_error(long_one_liner, 300) == long_one_liner
-    assert short_error(long_one_liner + "\nmore", None) == long_one_liner
-    assert short_error("") == ""
+def test_status_page_shows_link_failure_counts(con: sqlite3.Connection, scraper_app: TestClient) -> None:
+    record_run_ago(con, 1, link_sheet_failures=2, link_clipboard_failures=3)
+    assert "2 sheet / 3 clipboard" in scraper_app.get("/status").text
 
 
-def test_status_page_shows_link_failure_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    client: TestClient = make_app(tmp_path, monkeypatch)
-    now: datetime = datetime.now(UTC)
-    add_runs(
-        tmp_path,
-        [
-            {
-                "started_at": (now - timedelta(minutes=1)).isoformat(),
-                "finished_at": now.isoformat(),
-                "new_posts": 1,
-                "link_sheet_failures": 2,
-                "link_clipboard_failures": 3,
-            }
-        ],
-        (*DEVICE_COLUMNS, "link_sheet_failures INTEGER", "link_clipboard_failures INTEGER"),
-    )
+def test_status_page_shows_new_stories_column(con: sqlite3.Connection, scraper_app: TestClient) -> None:
+    record_run_ago(con, 1, new_stories=4)
+    insert_story(con, "s1", datetime.now(UTC).isoformat(), username="alice", media_file="stories/s1.jpg")
 
-    body: str = client.get("/status").text
-    assert "2 sheet / 3 clipboard" in body
-
-
-def test_status_page_shows_new_stories_column(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    client: TestClient = make_app(tmp_path, monkeypatch)
-    now: datetime = datetime.now(UTC)
-    add_runs(
-        tmp_path,
-        [
-            {
-                "started_at": (now - timedelta(minutes=1)).isoformat(),
-                "finished_at": now.isoformat(),
-                "new_posts": 0,
-                "new_stories": 4,
-            }
-        ],
-        (*DEVICE_COLUMNS, "new_stories INTEGER"),
-    )
-    feed_sql(
-        tmp_path,
-        "CREATE TABLE stories (id TEXT PRIMARY KEY, username TEXT, media_file TEXT, kind TEXT,"
-        " posted_date TEXT, scraped_at TEXT)",
-        ("INSERT INTO stories VALUES ('s1','alice','stories/s1.jpg','story','1h',?)", (now.isoformat(),)),
-    )
-
-    body: str = client.get("/status").text
+    body: str = scraper_app.get("/status").text
     assert "1 story stored" in body
     # the runs table row's own new_stories value, distinct from the currently-active count above
     assert "<td>4</td>" in body
@@ -196,33 +148,41 @@ def test_status_counts_down_the_daily_run_budget(tmp_path: Path, monkeypatch: py
 
 
 def test_status_shows_the_allowlist_and_a_held_refresh(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    con: sqlite3.Connection, scraper_app: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client: TestClient = make_app(tmp_path, monkeypatch)
-    assert "Allowlist: not in use" in _schedule(client)
-    feed_sql(
-        tmp_path,
-        "CREATE TABLE following (username TEXT PRIMARY KEY, updated_at TEXT NOT NULL)",
-        "CREATE TABLE following_pending (username TEXT PRIMARY KEY, seen_at TEXT NOT NULL)",
-        "INSERT INTO following VALUES ('a', '2026-10-01T08:00:00+00:00'), ('b', '2026-10-01T08:00:00+00:00')",
+    assert "Allowlist: not in use" in _schedule(scraper_app)
+    db.store_following(con, ["a", "b"])
+    today: str = datetime.now(UTC).strftime("%Y-%m-%d")
+    assert re.search(
+        rf"Allowlist: 2 account\(s\), refreshed {today} \d\d:\d\d UTC(<br>|</)", _schedule(scraper_app)
     )
-    assert "Allowlist: 2 account(s), refreshed 2026-10-01 08:00 UTC</" in _schedule(client).replace(
-        "<br>", "</"
-    )
-    feed_sql(tmp_path, "INSERT INTO following_pending VALUES ('a', '2026-10-02')")
-    assert "a refresh that found 1 is held back" in _schedule(client)
+    monkeypatch.setattr(config, "FOLLOWING_SHRINK_PERCENT", 75)
+    assert db.store_following(con, ["a"]) == (1, 2)
+    assert "a refresh that found 1 is held back" in _schedule(scraper_app)
+
+
+class Disk(NamedTuple):
+    total: int
+    used: int
+    free: int
 
 
 def test_status_shows_disk_use(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client: TestClient = make_app(tmp_path, monkeypatch)
     media: Path = tmp_path / "media"
     (media / "stories").mkdir(parents=True)
-    (media / "a.webp").write_bytes(b"x" * 3 * 2**20)
-    (media / "stories" / "b.webp").write_bytes(b"x" * 2**20)
+    path: Path
+    size: int
+    for path, size in ((media / "a.webp", 3 * 2**20), (media / "stories" / "b.webp", 2**20)):
+        path.touch()
+        os.truncate(path, size)  # sparse: the page reads sizes, not contents
     (media / "gone.webp").symlink_to(media / "missing")  # unreadable, left out
-    (tmp_path / "posts.sqlite-wal").write_bytes(b"x" * 2**20)
-    schedule: str = _schedule(client)
-    assert re.search(r"Disk: media 4 MiB \(2 file\(s\)\), database 1 MiB, [\d.]+ (GiB|MiB) free", schedule)
-    from feedserver import status  # the copy make_app imported
+    wal: Path = tmp_path / "posts.sqlite-wal"
+    wal.touch()
+    os.truncate(wal, 2**20)
 
-    assert status._mib(5 * 2**30) == "5.0 GiB"
+    def disk_usage(path: Path) -> Disk:
+        return Disk(10 * 2**30, 5 * 2**30, 5 * 2**30)
+
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    assert "Disk: media 4 MiB (2 file(s)), database 1 MiB, 5.0 GiB free" in _schedule(client)

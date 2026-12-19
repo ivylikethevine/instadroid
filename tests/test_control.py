@@ -15,27 +15,24 @@ from shared import control as files
 from shared.jsonvalues import JSON
 
 from tests.deviceflows import StopLoop, connect_raises, sleeps_then, stop_at_first_run
-from tests.feedclient import add_runs, make_app
+from tests.feedclient import TOKEN, add_runs, bearer, make_app, run_ago
 from tests.support import json_body, json_object, record_run_ago
 
 
 @pytest.fixture
-def con(con: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> sqlite3.Connection:
-    monkeypatch.setattr(config, "CONTROL_DIR", tmp_path)
+def con(con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> sqlite3.Connection:
     monkeypatch.setattr(config, "RUN_NOW_MIN_MINUTES", 30)
     monkeypatch.setattr(config, "CONTROL_POLL_SECONDS", 30)
     return con
 
 
-def test_lock_and_its_expiry(
-    con: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_lock_and_its_expiry(con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "LOCK_MAX_HOURS", 6)
     assert not control.locked()
     control.set_lock(True)
-    assert control.locked() and (tmp_path / "manual.lock").exists()
+    assert control.locked() and (config.CONTROL_DIR / "manual.lock").exists()
     old: float = time.time() - 7 * 3600
-    os.utime(tmp_path / "manual.lock", (old, old))
+    os.utime(config.CONTROL_DIR / "manual.lock", (old, old))
     assert not control.locked()  # forgotten: ignored
     monkeypatch.setattr(config, "LOCK_MAX_HOURS", 0)
     assert control.locked()  # 0 = a lock never expires
@@ -44,7 +41,7 @@ def test_lock_and_its_expiry(
 
 
 def test_a_hold_never_expires_and_unlock_clears_it(
-    con: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(config, "LOCK_MAX_HOURS", 6)
     assert control.hold_reason() is None
@@ -52,7 +49,7 @@ def test_a_hold_never_expires_and_unlock_clears_it(
     reason: str | None = control.hold_reason()
     assert control.locked() and reason is not None and "wants a human" in reason
     old: float = time.time() - 7 * 24 * 3600
-    os.utime(tmp_path / "needs-human.hold", (old, old))
+    os.utime(config.CONTROL_DIR / "needs-human.hold", (old, old))
     assert control.locked()  # a week old and still holding: no timer resumes it
     control.set_lock(False)  # unlock is the one way out
     assert not control.locked() and control.hold_reason() is None
@@ -60,7 +57,6 @@ def test_a_hold_never_expires_and_unlock_clears_it(
 
 def test_a_needs_human_error_holds_all_later_runs(
     con: sqlite3.Connection,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -71,7 +67,9 @@ def test_a_needs_human_error_holds_all_later_runs(
     exc: Exception | None
     stats, exc = scrape.run_recorded(con)
     assert stats is None and isinstance(exc, RuntimeError)
-    assert control.locked() and (tmp_path / "needs-human.hold").read_text().startswith("RuntimeError(")
+    assert control.locked() and (config.CONTROL_DIR / "needs-human.hold").read_text().startswith(
+        "RuntimeError("
+    )
     assert "holding all runs until `scraper.py unlock`" in capsys.readouterr().out
     # A device failure, by contrast, is retried and never holds.
     control.set_lock(False)
@@ -95,14 +93,14 @@ def test_the_poll_loop_holds_while_held(
     assert "Instagram needs a person (RuntimeError('still on login screen" in out and "resuming" in out
 
 
-def test_scrape_now_waits_for_the_rate_limit(con: sqlite3.Connection, tmp_path: Path) -> None:
+def test_scrape_now_waits_for_the_rate_limit(con: sqlite3.Connection) -> None:
     control.request_run_now()
     record_run_ago(con, 45)
     record_run_ago(con, 10)
-    assert not control.take_run_now(con) and (tmp_path / "scrape-now").exists()  # too soon: kept
+    assert not control.take_run_now(con) and (config.CONTROL_DIR / "scrape-now").exists()  # too soon: kept
     con.execute("DELETE FROM runs")
     record_run_ago(con, 45)
-    assert control.take_run_now(con) and not (tmp_path / "scrape-now").exists()
+    assert control.take_run_now(con) and not (config.CONTROL_DIR / "scrape-now").exists()
 
 
 def test_wait_sleeps_in_steps_and_ends_early_for_scrape_now(
@@ -118,16 +116,16 @@ def test_wait_sleeps_in_steps_and_ends_early_for_scrape_now(
 
 
 def test_wait_and_the_poll_loop_record_the_next_run(
-    con: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sleeps: list[float] = []
     monkeypatch.setattr(time, "sleep", sleeps.append)
     before: datetime = datetime.now(UTC)
     control.wait(con, 3600)
-    at: datetime | None = files.next_run(tmp_path)
+    at: datetime | None = files.next_run(config.CONTROL_DIR)
     assert at is not None and timedelta(minutes=59) < at - before <= timedelta(hours=1, seconds=5)
     control.set_next_run()
-    at = files.next_run(tmp_path)
+    at = files.next_run(config.CONTROL_DIR)
     assert at is not None and at - before < timedelta(minutes=1)
 
 
@@ -190,18 +188,17 @@ def test_control_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert json_body(client.delete("/control/lock")) == {"locked": False, "scrape_now": False, "hold": None}
     assert not (control_dir / "needs-human.hold").exists()
 
-    recent: str = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
-    add_runs(tmp_path, [{"started_at": recent, "finished_at": recent, "new_posts": 0}], ())
+    add_runs(tmp_path, [run_ago(5, duration=0, new_posts=0)], ())
     r: Response = client.post("/control/scrape-now")
     detail: JSON = json_object(r)["detail"]
     assert r.status_code == 429 and isinstance(detail, str) and "25" in detail  # 30 - 5 minutes to go
 
 
 def test_control_endpoints_need_the_feed_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("FEED_TOKEN", "t0ken")
+    monkeypatch.setenv("FEED_TOKEN", TOKEN)
     client: TestClient = _control_app(tmp_path, monkeypatch)
     assert client.post("/control/lock").status_code == 401
-    assert client.post("/control/lock", headers={"Authorization": "Bearer t0ken"}).status_code == 200
+    assert client.post("/control/lock", headers=bearer()).status_code == 200
 
 
 def test_a_cross_site_browser_request_cannot_change_anything(
@@ -220,14 +217,13 @@ def test_a_cross_site_browser_request_cannot_change_anything(
 
 def test_the_poll_loop_ignores_a_forgotten_lock_with_a_warning(
     con: sqlite3.Connection,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(config, "LOCK_MAX_HOURS", 6)
     control.set_lock(True)
     old: float = time.time() - 7 * 3600
-    os.utime(tmp_path / "manual.lock", (old, old))
+    os.utime(config.CONTROL_DIR / "manual.lock", (old, old))
     sleeps: list[float] = []
     monkeypatch.setattr(time, "sleep", sleeps.append)
     control.wait_while_locked()

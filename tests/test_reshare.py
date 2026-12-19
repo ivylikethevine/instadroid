@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw, ImageOps
 from shared import sqlrows
 
 from tests.deviceflows import feed_device, run_caps
-from tests.support import insert_post, insert_story, sql_strs
+from tests.support import insert_post, insert_slide, insert_story, sql_strs
 
 WIDTH: int = 540
 HEIGHT: int = 828
@@ -136,8 +136,8 @@ def test_only_a_bare_reshare_of_a_stored_post_is_deleted(
     con: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _store_post(con, "cover", _OTHER)
-    con.execute("INSERT INTO media (post_id, idx, file) VALUES ('cover', 1, 'slide.webp')")
     capture.save_media(_POST, config.MEDIA_DIR / "slide.webp")  # the reshared image is a later slide
+    insert_slide(con, "cover", 1, "slide.webp", media=None)
     _store_post(con, "pruned", None)  # its file is gone from disk
     (config.MEDIA_DIR / "junk.webp").write_bytes(b"not an image")
     _store_post(con, "junk", None)
@@ -184,7 +184,7 @@ def test_each_file_is_decoded_once_and_its_thumbnails_kept(
     decoded: list[str] = _count_decodes(monkeypatch)
     _store_post(con, "p", _POST)
     _store_post(con, "flat", Image.new("RGB", (1080, 1350), "black"))
-    con.execute("INSERT INTO media (post_id, idx, file) VALUES ('other', 1, 'p.webp')")
+    insert_slide(con, "other", 1, "p.webp", media=None)
     _store_story(con, "bare", _story())
     assert reshare.drop_reshared_stories(con, "") == 1
     assert sorted(decoded) == ["flat", "p"]  # p.webp once, though two rows name it

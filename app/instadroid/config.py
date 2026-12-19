@@ -2,26 +2,29 @@
 time, so tests can monkeypatch any of them."""
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 
 from shared import control, env
 from shared.fileenv import env_secret
 
 
-def _choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
+def env_choice(
+    name: str, default: str, allowed: tuple[str, ...], environ: Mapping[str, str] = os.environ
+) -> str:
     """The environment variable `name`, trimmed and lowercased, when it's one of `allowed`; otherwise
     `default`, with a warning for a value that isn't."""
-    value: str = os.environ.get(name, default).strip().lower()
+    value: str = environ.get(name, default).strip().lower()
     if value not in allowed:
         print(f"WARN: unknown {name} {value!r}; falling back to {default}", flush=True)
         return default
     return value
 
 
-def _flag(name: str, default: bool) -> bool:
+def env_flag(name: str, default: bool, environ: Mapping[str, str] = os.environ) -> bool:
     """The environment variable `name` as a switch: on for 1/true/yes/on, off for 0/false/no/off or
     empty (any case); otherwise `default`, with a warning for a value that is neither."""
-    value: str = os.environ.get(name, "1" if default else "0").strip().lower()
+    value: str = environ.get(name, "1" if default else "0").strip().lower()
     if value in ("1", "true", "yes", "on"):
         return True
     if value in ("0", "false", "no", "off", ""):
@@ -48,7 +51,7 @@ POLL_MAX_H: float = env.env_poll_max_hours()
 # instead and skip the switcher navigation entirely — e.g. pair with FOLLOWING_REFRESH_DAYS's
 # allowlist to filter Home's suggested content rather than fighting the switcher for it. Any other
 # value falls back to "chrono" (logged once at import).
-FEED_MODE: str = _choice("FEED_MODE", "chrono", ("chrono", "home"))
+FEED_MODE: str = env_choice("FEED_MODE", "chrono", ("chrono", "home"))
 MAX_SCROLLS: int = int(os.environ.get("MAX_SCROLLS", "25"))
 STOP_AFTER_SEEN: int = int(os.environ.get("STOP_AFTER_SEEN", "4"))
 RETAIN_DAYS: int = int(os.environ.get("RETAIN_DAYS", "60"))  # 0 disables deletion
@@ -67,7 +70,7 @@ MEDIA_FORMATS: dict[str, tuple[str, str]] = {
     "webp": (".webp", "WEBP"),
     "jpeg": (".jpg", "JPEG"),
 }  # format -> (extension, Pillow format)
-MEDIA_FORMAT: str = _choice("MEDIA_FORMAT", "webp", tuple(MEDIA_FORMATS))
+MEDIA_FORMAT: str = env_choice("MEDIA_FORMAT", "webp", tuple(MEDIA_FORMATS))
 # Every extension saved media can have (retention and the avatar sweep look for each): keep a format in
 # MEDIA_FORMATS as long as files written in it may still exist.
 MEDIA_EXTS: tuple[str, ...] = tuple(ext for ext, _ in MEDIA_FORMATS.values())
@@ -80,11 +83,11 @@ IG_PKG: str = "com.instagram.android"
 # service recover on its own from a fresh /data volume or the /data/system-reset scenario in
 # docs/INCIDENTS.md, where Instagram's package registration was orphaned but the app itself wasn't touched.
 # Off (0/false/no) falls back to the original behavior: raise and require a manual `adb install`.
-IG_AUTO_INSTALL: bool = _flag("IG_AUTO_INSTALL", True)
+IG_AUTO_INSTALL: bool = env_flag("IG_AUTO_INSTALL", True)
 # On the first connect after a start, wait for Android to finish booting (up to BOOT_WAIT_SECONDS) and
 # tune the device (instadroid/tune.py): idempotent, one adb round trip. Off (0/false/no) skips the tuning;
 # the boot wait always runs, and `scraper.py tune` tunes regardless.
-TUNE_ON_CONNECT: bool = _flag("TUNE_ON_CONNECT", True)
+TUNE_ON_CONNECT: bool = env_flag("TUNE_ON_CONNECT", True)
 BOOT_WAIT_SECONDS: float = float(os.environ.get("BOOT_WAIT_SECONDS", "600"))
 # Force one Instagram version profile: a directory under igprofiles/ ("v424", or just "424"). Empty (the
 # default) = the highest profile at or below the installed Instagram version, chosen on every connect.
@@ -146,14 +149,14 @@ BACKUP_KEEP: int = int(os.environ.get("BACKUP_KEEP", "7"))
 # Apply a suspected rename without a person, once the Following list bears it out (db.confirmed_renames()):
 # the new username is on the list and the old one isn't. Off by default: a wrong merge joins two accounts'
 # histories for good, and no rename has been seen on a device yet. Needs FOLLOWING_REFRESH_DAYS.
-RENAME_AUTO_APPLY: bool = _flag("RENAME_AUTO_APPLY", False)
+RENAME_AUTO_APPLY: bool = env_flag("RENAME_AUTO_APPLY", False)
 MAX_STORIES_PER_RUN: int = int(os.environ.get("MAX_STORIES_PER_RUN", "10"))
 # Read each stored story frame's text with tesseract at the end of a run (ocr.py), into the stories feed
 # and /browse's search. Off by default: tesseract peaks near 72MiB beside the scraper in the app
 # container's 256m, and needs the image built with it. STORY_OCR_LANG is tesseract's -l, e.g. "eng+deu" (each needs its traineddata).
-STORY_OCR: bool = _flag("STORY_OCR", False)
+STORY_OCR: bool = env_flag("STORY_OCR", False)
 STORY_OCR_LANG: str = os.environ.get("STORY_OCR_LANG", "eng")
-TIME_DISTRIBUTION: str = _choice("TIME_DISTRIBUTION", "uniform", ("uniform", "lognormal", "daynight"))
+TIME_DISTRIBUTION: str = env_choice("TIME_DISTRIBUTION", "uniform", ("uniform", "lognormal", "daynight"))
 # The device's timezone: DEVICE_TIMEZONE, else TZ (the zone the feeds show times in). Tuning applies it
 # to the device (tune.py), bare dates Instagram shows are read in it, and it's "local"
 # for the daynight distribution below. Empty = the device's own timezone is left alone and both are
@@ -200,10 +203,10 @@ MAX_RUNS_PER_DAY: int = env.env_max_runs_per_day()
 # 0 (default): on startup, wait out whatever's left of the poll interval since the last recorded run
 # before scraping, so a `docker compose up`, recreate or crash-restart isn't an extra off-schedule
 # scrape (see scrape.startup_wait_seconds()). 1: scrape immediately on every start, the old behavior.
-SCRAPE_ON_STARTUP: bool = _flag("SCRAPE_ON_STARTUP", False)
+SCRAPE_ON_STARTUP: bool = env_flag("SCRAPE_ON_STARTUP", False)
 # Readers' refresh URLs, whitespace-separated, each requested after a run stores something new so the
 # reader fetches now instead of waiting out its own poll interval or per-feed TTL (see
-# scrape._ping_readers()). A URL is a GET unless prefixed with its method, `PUT:` or `POST:`, and a
+# scrape.ping_readers()). A URL is a GET unless prefixed with its method, `PUT:` or `POST:`, and a
 # user:password in it is sent as basic auth: FreshRSS's "online cron" actualize URL as is, Miniflux's
 # `PUT:https://user:password@host/v1/feeds/refresh`. Empty disables. It carries tokens, so it takes a
 # _FILE variant.

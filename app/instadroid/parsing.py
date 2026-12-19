@@ -196,7 +196,7 @@ class StoryItem(TypedDict):
     bounds: str | None
 
 
-def _new_post(user: str, kind: str, date: str, place: str, clip_top: int) -> Post:
+def new_post(user: str, kind: str, date: str, place: str, clip_top: int) -> Post:
     return {
         "kind": kind,
         "username": user,
@@ -243,7 +243,7 @@ def parse_hierarchy(xml: str) -> list[Post]:
         text: str = n.get("text") or ""
         if id_matches(rid, SELECTORS["feed_list_id"]):
             in_list = True
-            cur = _new_post("", "", "", "", clip_top)  # provisional: the header-less top card
+            cur = new_post("", "", "", "", clip_top)  # provisional: the header-less top card
             cur["headless"] = True
             posts.append(cur)
             continue
@@ -283,7 +283,7 @@ def parse_hierarchy(xml: str) -> list[Post]:
                 cur["complete"] = True  # we saw the whole bottom of the previous card
             cur = None
             if m:  # sponsored / suggested cards have a different header and are skipped
-                cur = _new_post(
+                cur = new_post(
                     m.group("user"),
                     m.group("kind").lower(),
                     m.group("date"),

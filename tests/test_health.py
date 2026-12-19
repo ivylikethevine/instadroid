@@ -1,28 +1,25 @@
-from datetime import UTC, datetime, timedelta
+"""/health, which the compose healthcheck reads, and the parts of /status that report on recent runs."""
+
+import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from httpx2 import Response
+from instadroid import db
 from shared.jsonvalues import JSON as Json
 
-from tests.feedclient import DEVICE_COLUMNS, add_runs, feed_sql, make_app
-from tests.support import json_body, json_object
+from tests.feedclient import DEVICE_COLUMNS, add_runs, feed_sql, make_app, run_ago
+from tests.support import json_body, json_object, record_run_ago
 
 
 def _add_runs(tmp_path: Path, runs: list[tuple[float, str | None, str | None]]) -> None:
     """runs: [(finished_hours_ago, error, warning)] — each run took 5 minutes."""
-    now: datetime = datetime.now(UTC)
     add_runs(
         tmp_path,
         [
-            {
-                "started_at": (now - timedelta(hours=hours_ago, minutes=5)).isoformat(),
-                "finished_at": (now - timedelta(hours=hours_ago)).isoformat(),
-                "new_posts": 0,
-                "error": error,
-                "warning": warning,
-            }
+            run_ago(hours_ago * 60 + 5, new_posts=0, error=error, warning=warning)
             for hours_ago, error, warning in sorted(runs, key=lambda r: -r[0])  # oldest first, like real ids
         ],
         (*DEVICE_COLUMNS, "warning TEXT"),
@@ -102,16 +99,17 @@ def test_status_page_shows_instagram_version_and_image(
     assert "(profile" not in body  # a runs table from before selector_profile existed
 
 
-def test_status_page_shows_the_selector_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    client: TestClient = make_app(tmp_path, monkeypatch)
-    _add_runs(tmp_path, [(0.1, None, None)])
-    feed_sql(
-        tmp_path,
-        "ALTER TABLE runs ADD COLUMN ig_version TEXT",
-        "ALTER TABLE runs ADD COLUMN selector_profile TEXT",
-        "UPDATE runs SET android_release='13', ig_version='446.0.0.49.77', selector_profile='v445'",
+def test_status_page_shows_the_selector_profile(con: sqlite3.Connection, scraper_app: TestClient) -> None:
+    at: str = datetime.now(UTC).isoformat()
+    db.record_run(
+        con,
+        at,
+        at,
+        0,
+        None,
+        {"android_release": "13", "ig_version": "446.0.0.49.77", "selector_profile": "v445"},
     )
-    assert "Instagram 446.0.0.49.77 (profile v445)" in client.get("/status").text
+    assert "Instagram 446.0.0.49.77 (profile v445)" in scraper_app.get("/status").text
 
 
 def test_status_page_shows_the_health_reason(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -122,17 +120,12 @@ def test_status_page_shows_the_health_reason(tmp_path: Path, monkeypatch: pytest
     assert "OVERDUE" in body and "no scrape run has finished" in body
 
 
-def test_status_page_shows_peak_memory_and_oom_kills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    client: TestClient = make_app(tmp_path, monkeypatch)
-    _add_runs(tmp_path, [(0.2, None, None), (0.1, None, None)])
-    feed_sql(
-        tmp_path,
-        "ALTER TABLE runs ADD COLUMN mem_peak_mb INTEGER",
-        "ALTER TABLE runs ADD COLUMN oom_kills INTEGER",
-        "UPDATE runs SET mem_peak_mb=1843, oom_kills=0 WHERE id=1",
-        "UPDATE runs SET mem_peak_mb=2012, oom_kills=7 WHERE id=2",
-    )
-    body: str = client.get("/status").text
+def test_status_page_shows_peak_memory_and_oom_kills(
+    con: sqlite3.Connection, scraper_app: TestClient
+) -> None:
+    record_run_ago(con, 12, mem_peak_mb=1843, oom_kills=0)
+    record_run_ago(con, 6, mem_peak_mb=2012, oom_kills=7)
+    body: str = scraper_app.get("/status").text
     assert "<th>Peak mem</th>" in body
     assert "<td>1843 MiB</td>" in body
     assert "<td>2012 MiB, 7 OOM kill(s)</td>" in body

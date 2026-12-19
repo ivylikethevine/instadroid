@@ -1,7 +1,9 @@
 """/browse over a database with the real schema: the account list, timelines, paging, search and auth."""
 
 import re
+import shutil
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from html import unescape
 from pathlib import Path
@@ -9,11 +11,10 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from httpx2 import Response
+from shared.search import fts_query
 
-from tests.feedclient import make_app
+from tests.feedclient import TOKEN, bearer, make_app, shared_app
 from tests.support import insert_post
-
-TOKEN: str = "s3cret-token"
 
 
 def _post(
@@ -32,8 +33,8 @@ def _post(
 
 
 @pytest.fixture
-def client(con: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    return make_app(tmp_path, monkeypatch, seed="")
+def client(scraper_app: TestClient) -> TestClient:
+    return scraper_app
 
 
 def _older_link(r: Response) -> str:
@@ -152,6 +153,20 @@ def test_search_results_page_with_the_query_kept(con: sqlite3.Connection, client
     assert "needle one" in second.text and "needle two" not in second.text and "other" not in second.text
 
 
+@pytest.fixture(scope="module")
+def searchable(tmp_path_factory: pytest.TempPathFactory, schema_template: Path) -> tuple[TestClient, Path]:
+    """A feed server over the scraper's schema with one post, for the search tests that only read it, and
+    its database."""
+    folder: Path = tmp_path_factory.mktemp("search")
+    database: Path = folder / "posts.sqlite"
+    shutil.copyfile(schema_template, database)
+    seed: str = (
+        "INSERT INTO posts (id, username, caption, scraped_at, hash)"
+        " VALUES ('a', 'alice', 'plain words', '2026-09-01T12:00:00+00:00', 'a');"
+    )
+    return shared_app(folder, seed), database
+
+
 @pytest.mark.parametrize(
     "q",
     [
@@ -180,23 +195,17 @@ def test_search_results_page_with_the_query_kept(con: sqlite3.Connection, client
         " ".join(["w"] * 5000),
     ],
 )
-def test_no_query_text_reaches_fts5_as_syntax(con: sqlite3.Connection, client: TestClient, q: str) -> None:
-    _post(con, "a", "alice", "plain words")
-    from feedserver import queries
-
+def test_no_query_text_reaches_fts5_as_syntax(searchable: tuple[TestClient, Path], q: str) -> None:
+    client: TestClient
+    database: Path
+    client, database = searchable
     assert client.get("/browse", params={"q": q}).status_code == 200
     # all_rows() would hide an FTS5 syntax error as "no rows": run the match itself.
-    query: str = queries.fts_query(q)
+    query: str = fts_query(q)
+    con: sqlite3.Connection
     if query:
-        con.execute("SELECT rowid FROM posts_fts WHERE posts_fts MATCH ?", (query,)).close()
-
-
-def test_fts_query_quotes_every_word_and_caps_their_number(client: TestClient) -> None:
-    from feedserver import queries
-
-    assert queries.fts_query('say "hi" NOT') == '"say"* """hi"""* "NOT"*'
-    assert queries.fts_query(" \t\x00 ") == ""
-    assert queries.fts_query(" ".join(["w"] * 100)).count('"w"*') == queries.MAX_SEARCH_WORDS
+        with closing(sqlite3.connect(database)) as con:
+            con.execute("SELECT rowid FROM posts_fts WHERE posts_fts MATCH ?", (query,)).close()
 
 
 def test_a_syntax_word_is_searched_as_a_word(con: sqlite3.Connection, client: TestClient) -> None:
@@ -237,22 +246,21 @@ def test_browse_needs_the_token_and_writes_none_of_it(
     con: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _post(con, "a", "alice", "needle", media="a.webp")
+    (tmp_path / "media" / "a.webp").write_bytes(b"x")
     _post(con, "b", "alice", "needle", day=2)
-    monkeypatch.setenv("FEED_TOKEN", TOKEN)
-    client: TestClient = make_app(tmp_path, monkeypatch, seed="")
+    client: TestClient = make_app(tmp_path, monkeypatch, seed="", token=TOKEN)
     params: dict[str, str]
     for params in ({}, {"user": "alice"}, {"q": "needle"}):
         r: Response = client.get("/browse", params=params)
         assert r.status_code == 401
         assert r.headers["www-authenticate"] == 'Basic realm="instadroid"'
     page: Response = client.get(
-        "/browse",
-        params={"q": "needle", "limit": 1, "user": "alice"},
-        headers={"Authorization": f"Bearer {TOKEN}"},
+        "/browse", params={"q": "needle", "limit": 1, "user": "alice"}, headers=bearer()
     )
     assert page.status_code == 200 and TOKEN not in page.text
-    from feedserver import auth
-
-    assert auth.media_sig("a.webp") not in page.text  # the newest post has no image
-    older: Response = client.get(_older_link(page), headers={"Authorization": f"Bearer {TOKEN}"})
-    assert f"a.webp?sig={auth.media_sig('a.webp')}" in older.text and TOKEN not in older.text
+    assert "sig=" not in page.text  # the newest post has no image
+    older: Response = client.get(_older_link(page), headers=bearer())
+    assert TOKEN not in older.text
+    signed: re.Match[str] | None = re.search(r'(/media/a\.webp\?sig=\w+)"', older.text)
+    assert signed is not None
+    assert client.get(signed[1]).status_code == 200  # the image loads with no token

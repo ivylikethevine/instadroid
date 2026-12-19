@@ -2,7 +2,6 @@
 
 import sqlite3
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import NamedTuple
 
 import pytest
@@ -11,7 +10,7 @@ from shared import sqlrows
 
 from tests.deviceflows import feed_device
 from tests.fakedevice import FakeDevice
-from tests.support import insert_post
+from tests.support import insert_post, legacy_db
 
 pytestmark: pytest.MarkDecorator = pytest.mark.usefixtures("fast_offline")
 
@@ -135,16 +134,9 @@ def test_zero_per_run_disables_backfilling(stored: QuietRun, monkeypatch: pytest
     assert _row(stored.con, stored.top)[1] is None and _row(stored.con, stored.other)[1] is None
 
 
-def test_the_attempts_column_is_added_to_an_existing_database(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path: Path = tmp_path / "old.sqlite"
-    monkeypatch.setattr(config, "DB_PATH", str(path))
-    old: sqlite3.Connection = sqlite3.connect(path)
-    old.execute(
-        "CREATE TABLE posts (id TEXT PRIMARY KEY, username TEXT NOT NULL, kind TEXT, posted_date TEXT,"
-        " caption TEXT, media_file TEXT, scraped_at TEXT NOT NULL)"
-    )
+@pytest.mark.usefixtures("db_paths")
+def test_the_attempts_column_is_added_to_an_existing_database() -> None:
+    old: sqlite3.Connection = legacy_db()
     old.commit()
     old.close()
     con: sqlite3.Connection = db.db_init()

@@ -8,7 +8,7 @@ import pytest
 from instadroid import config, db, retention
 from shared import sqlrows
 
-from tests.support import fetch_row, insert_post, sql_strs
+from tests.support import fully_migrated, insert_post, post_row, reopen_at, sql_strs
 
 STAMP: str = "2026-09-14T00:00:00+00:00"
 
@@ -75,7 +75,7 @@ def test_writes_that_leave_the_caption_alone_leave_the_index_alone(con: sqlite3.
 def test_a_merge_under_the_same_id_replaces_the_row_without_a_stale_entry(con: sqlite3.Connection) -> None:
     """write_merged() uses INSERT OR REPLACE, which fires no delete trigger and changes the rowid."""
     insert_post(con, "p1", caption="...")
-    existing: sqlite3.Row = fetch_row(con.execute("SELECT * FROM posts WHERE id = 'p1'"))
+    existing: sqlite3.Row = post_row(con, "p1")
     new: db.StoredPost = {**db.stored_post(existing), "caption": "the real caption"}
     row: db.StoredPost
     row, _ = db.merged_fields(existing, new, datetime.now(UTC))
@@ -87,7 +87,7 @@ def test_a_merge_under_the_same_id_replaces_the_row_without_a_stale_entry(con: s
 
 def test_a_merge_onto_a_new_id_drops_the_old_entry(con: sqlite3.Connection) -> None:
     insert_post(con, "hash", caption="merged words")
-    existing: sqlite3.Row = fetch_row(con.execute("SELECT * FROM posts WHERE id = 'hash'"))
+    existing: sqlite3.Row = post_row(con, "hash")
     db.write_merged(con, "hash", {**db.stored_post(existing), "id": "code"})
     assert _matches(con, "merged") == {"code"}
     _assert_in_step(con)
@@ -132,11 +132,8 @@ def test_the_migration_backfills_a_database_without_an_index(con: sqlite3.Connec
     insert_post(con, "p1", caption="stored before the index")
     insert_post(con, "p2", caption=None)
     con.execute("INSERT INTO posts (id, username, scraped_at) VALUES (NULL, 'u', ?)", (STAMP,))
-    con.execute(f"PRAGMA user_version = {db.MIGRATIONS.index(db._migrate_search_index)}")
-    con.commit()
-    con.close()
-    con = db.db_init()
-    assert sqlrows.scalar_int(con.execute("PRAGMA user_version")) == len(db.MIGRATIONS)
+    con = reopen_at(con, db.migrate_search_index)
+    assert fully_migrated(con)
     assert _matches(con, "index") == {"p1"}
     _assert_in_step(con)
     insert_post(con, "p3", caption="stored after the index")
@@ -146,7 +143,7 @@ def test_the_migration_backfills_a_database_without_an_index(con: sqlite3.Connec
 def test_a_rerun_of_the_migration_starts_over(con: sqlite3.Connection) -> None:
     """What a crash before the version bump retries."""
     insert_post(con, "p1", caption="only once")
-    db._migrate_search_index(con)
+    db.migrate_search_index(con)
     con.commit()
     assert _matches(con, "once") == {"p1"}
     _assert_in_step(con)

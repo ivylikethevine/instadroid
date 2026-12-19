@@ -8,10 +8,8 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx2 import Response
 
-from tests.feedclient import TWO_POSTS, make_app
-from tests.support import Json, json_object
-
-FRSS: str = "{https://freshrss.org/opml}"
+from tests.feedclient import FRSS, TWO_POSTS, make_app
+from tests.support import Json, json_items, json_object
 
 THREE_POSTS: str = (
     TWO_POSTS
@@ -35,9 +33,16 @@ def _app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, groups: str | None) ->
 def _categories(r: Response) -> list[tuple[str | None, str | None, list[str | None]]]:
     """(name, Dynamic OPML URL, feed URLs) of each category of an /opml answer, in order."""
     return [
-        (c.get("text"), c.get(f"{FRSS}opmlUrl"), [o.get("xmlUrl") for o in c.findall("outline")])
+        (c.get("text"), c.get(f"{{{FRSS}}}opmlUrl"), [o.get("xmlUrl") for o in c.findall("outline")])
         for c in ET.fromstring(r.text).findall("./body/outline")
     ]
+
+
+def _detail(r: Response) -> str:
+    """An error answer's detail."""
+    detail: Json = json_object(r)["detail"]
+    assert isinstance(detail, str)
+    return detail
 
 
 def _authors(r: Response) -> list[str | None]:
@@ -58,8 +63,7 @@ def test_group_feed_holds_its_members_posts_only(tmp_path: Path, monkeypatch: py
 
     as_json: Response = client.get("/instagram.json", params={"group": "pals", "kind": "photo"})
     assert as_json.status_code == 200
-    items: Json = json_object(as_json)["items"]
-    assert isinstance(items, list) and len(items) == 2
+    assert len(json_items(as_json)) == 2
 
 
 def test_group_feed_and_user_narrow_together(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -71,8 +75,9 @@ def test_unknown_group_is_a_404_naming_the_groups(tmp_path: Path, monkeypatch: p
     client: TestClient = _app(tmp_path, monkeypatch, 'pals = ["someone"]\nwork = []\n')
     r: Response = client.get("/instagram.xml", params={"group": "nope"})
     assert r.status_code == 404
-    assert "pals, work" in r.json()["detail"]
-    assert _app(tmp_path / "none", monkeypatch, None).get("/opml", params={"group": "x"}).status_code == 404
+    assert "pals, work" in _detail(r)
+    (tmp_path / "groups.toml").unlink()  # read again on every request: no groups at all
+    assert client.get("/opml", params={"group": "x"}).status_code == 404
 
 
 def test_empty_group_is_an_empty_feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,7 +179,7 @@ def test_broken_groups_file_is_a_503_on_group_routes_only(
     r: Response = client.get("/opml")
     assert r.status_code == 503
     assert r.headers["retry-after"] == "60"
-    assert problem in r.json()["detail"]
+    assert problem in _detail(r)
     assert client.get("/instagram.xml", params={"group": "pals"}).status_code == 503
     assert client.get("/instagram.xml").status_code == 200
     page: Response = client.get("/subscribe")
@@ -205,7 +210,7 @@ def test_groups_file_that_can_t_be_read_is_a_503(
     client: TestClient = _app(tmp_path, monkeypatch, None)
     make(tmp_path / "groups.toml")
     r: Response = client.get("/opml")
-    assert r.status_code == 503 and problem in r.json()["detail"]
+    assert r.status_code == 503 and problem in _detail(r)
 
 
 def test_groups_file_under_a_file_is_a_503(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,7 +218,7 @@ def test_groups_file_under_a_file_is_a_503(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setenv("GROUPS_FILE", str(tmp_path / "not-a-dir" / "groups.toml"))
     client: TestClient = make_app(tmp_path, monkeypatch, seed=THREE_POSTS)
     r: Response = client.get("/opml")
-    assert r.status_code == 503 and "unreadable: [Errno 20] Not a directory" in r.json()["detail"]
+    assert r.status_code == 503 and "unreadable: [Errno 20] Not a directory" in _detail(r)
 
 
 def test_groups_file_setting_overrides_the_default_path(
@@ -228,9 +233,11 @@ def test_groups_file_setting_overrides_the_default_path(
 
 
 def test_subscribe_lists_each_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    page: str = _app(tmp_path, monkeypatch, 'pals = ["someone"]\n').get("/subscribe").text
+    client: TestClient = _app(tmp_path, monkeypatch, 'pals = ["someone"]\n')
+    page: str = client.get("/subscribe").text
     assert "<h2>By group</h2>" in page
     assert "http://feed.test/instagram.xml?group=pals" in page
     assert "http://feed.test/opml?group=pals" in page
     assert "http://feed.test/opml?ungrouped=1" in page
-    assert "By group" not in _app(tmp_path / "none", monkeypatch, None).get("/subscribe").text
+    (tmp_path / "groups.toml").unlink()
+    assert "By group" not in client.get("/subscribe").text

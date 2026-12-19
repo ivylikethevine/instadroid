@@ -1,4 +1,5 @@
 import itertools
+import shutil
 import sqlite3
 import time
 from collections.abc import Callable, Iterator
@@ -6,11 +7,13 @@ from pathlib import Path
 
 import pytest
 from devtools import new_profile
+from fastapi.testclient import TestClient
 from instadroid import adbcli, capture, config, db, device, diagnostics, tune, versioning
 
 from tests.deviceflows import connect_returns
 from tests.fakeadb import FakeAdb
 from tests.fakedevice import FakeDevice
+from tests.feedclient import make_app
 from tests.profilecli import host_state
 from tests.support import V424
 
@@ -123,16 +126,46 @@ def fast_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+@pytest.fixture(scope="session")
+def schema_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A database db_init() created, which each `con` starts as a copy of rather than building the schema
+    and running every migration again."""
+    folder: Path = tmp_path_factory.mktemp("schema")
+    mp: pytest.MonkeyPatch
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(config, "DB_PATH", str(folder / "posts.sqlite"))
+        mp.setattr(config, "MEDIA_DIR", folder / "media")
+        db.db_init().close()
+    return folder / "posts.sqlite"
+
+
 @pytest.fixture
-def con(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> sqlite3.Connection:
-    """A fresh database (db_init()) at tmp_path/posts.sqlite, with an empty media directory tmp_path/media
-    (config.MEDIA_DIR). A module needing more settings overrides it:
-    `def con(con: sqlite3.Connection, monkeypatch) -> ...`."""
+def db_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """config.DB_PATH at the returned tmp_path/posts.sqlite, which doesn't exist yet, with an empty media
+    directory tmp_path/media (config.MEDIA_DIR)."""
     media: Path = tmp_path / "media"
     media.mkdir()
     monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "posts.sqlite"))
     monkeypatch.setattr(config, "MEDIA_DIR", media)
-    return db.db_init()
+    return tmp_path / "posts.sqlite"
+
+
+@pytest.fixture
+def con(db_paths: Path, schema_template: Path) -> sqlite3.Connection:
+    """A fresh database (db_init()) at config.DB_PATH, in db_paths' layout. Its writes skip the sync to disk,
+    which no test needs. A module needing more settings overrides it:
+    `def con(con: sqlite3.Connection, monkeypatch) -> ...`."""
+    shutil.copyfile(schema_template, db_paths)
+    opened: sqlite3.Connection = db.db_init()
+    opened.execute("PRAGMA synchronous = OFF")
+    return opened
+
+
+@pytest.fixture
+def scraper_app(con: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    """The feed server over `con`'s database, the scraper's own schema: rows written through `con` are what
+    it serves."""
+    return make_app(tmp_path, monkeypatch, seed="")
 
 
 @pytest.fixture

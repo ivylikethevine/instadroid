@@ -4,11 +4,11 @@ where each one goes in FreshRSS."""
 import logging
 import sqlite3
 from html import escape
-from ipaddress import ip_address
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
+from shared.allowlist import allow_entry
 from shared.pagestyle import PAGE_STYLE, page
 
 from . import groups, queries, render, settings
@@ -22,21 +22,6 @@ code { background: #eee; padding: 0.1rem 0.3rem; overflow-wrap: anywhere; }
 .warn { color: #664d03; }
 """
 )
-
-
-def allow_entry(base: str) -> str | None:
-    """`base` as an entry of FreshRSS's INTERNAL_HOST_ALLOWLIST (`host:port`, the scheme's port when the
-    URL names none), or None for a public IP address, which FreshRSS fetches without one. A hostname
-    gets an entry: only FreshRSS knows what it resolves to there."""
-    parts: SplitResult = urlsplit(base)
-    host: str = parts.hostname or ""
-    try:
-        if ip_address(host).is_global:
-            return None
-    except ValueError:
-        pass
-    port: int = parts.port or (443 if parts.scheme == "https" else 80)
-    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
 def _warnings(base: str, ready: bool) -> str:

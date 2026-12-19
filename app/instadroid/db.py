@@ -636,7 +636,7 @@ def _each_row(
     return done
 
 
-def _migrate_dedupe(con: sqlite3.Connection) -> None:
+def migrate_dedupe(con: sqlite3.Connection) -> None:
     """Migration 1: backfill posted_at for rows written before that column existed, then merge any
     rows parsing.same_post() considers duplicates — the bug that let a card get stored twice when its caption
     hadn't rendered on the first pass. Uses the same merge path as a live scrape."""
@@ -682,7 +682,7 @@ def _migrate_dedupe(con: sqlite3.Connection) -> None:
     log(f"dedupe migration: merged {merged} duplicate row(s)")
 
 
-def _migrate_accounts(con: sqlite3.Connection) -> None:
+def migrate_accounts(con: sqlite3.Connection) -> None:
     """Migration 2: give every username already in posts an accounts row, so avatar capture and
     rename_account() have something to attach to for accounts seen before that table existed."""
     log("running one-time accounts backfill")
@@ -694,7 +694,7 @@ def _migrate_accounts(con: sqlite3.Connection) -> None:
     _each_row(con, "SELECT DISTINCT username FROM posts", "accounts backfill skipped", add)
 
 
-def _migrate_story_retention(con: sqlite3.Connection) -> None:
+def migrate_story_retention(con: sqlite3.Connection) -> None:
     """Migration 3: drop stories.expires_at now that stories share RETAIN_DAYS with posts."""
     if "expires_at" in sqlrows.column_names(con, "stories"):
         log("running one-time story-retention migration")
@@ -702,13 +702,13 @@ def _migrate_story_retention(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE stories DROP COLUMN expires_at")
 
 
-def _migrate_drop_media_post_index(con: sqlite3.Connection) -> None:
+def migrate_drop_media_post_index(con: sqlite3.Connection) -> None:
     """Migration 4: drop the media_post index, which duplicated the leftmost column of media's primary
     key (post_id, idx) and so only cost writes."""
     con.execute("DROP INDEX IF EXISTS media_post")
 
 
-def _migrate_rehash(con: sqlite3.Connection) -> None:
+def migrate_rehash(con: sqlite3.Connection) -> None:
     """Recompute posts.hash after parsing.post_id()'s key changed (2026-09-16: the caption's first 40
     characters instead of 200, so a truncated and an expanded caption hash alike). The stored caption
     is what the card's caption or, failing that, its media description was, so the same rule
@@ -742,7 +742,7 @@ def _stored_caption_hash(username: str, caption: str | None) -> str:
     )
 
 
-def _migrate_alt_hash(con: sqlite3.Connection) -> None:
+def migrate_alt_hash(con: sqlite3.Connection) -> None:
     """Fill posts.alt_hash where it can be worked out: the stored caption is the expanded one, so a
     row whose hash isn't that caption's was last seen collapsed, and the expanded key is its other
     form. A row stored under the expanded key gets its collapsed one the next time it's on screen."""
@@ -763,7 +763,7 @@ def _migrate_alt_hash(con: sqlite3.Connection) -> None:
     log(f"alt-hash migration: filled {filled} row(s)")
 
 
-def _migrate_merge_twins(con: sqlite3.Connection) -> None:
+def migrate_merge_twins(con: sqlite3.Connection) -> None:
     """Merge a row stored with neither a date nor a permalink into the row that holds the same
     account's same caption: the second capture of a post whose caption had just been expanded, taken
     after its header scrolled off. The other row wins, as in a live merge; the twin's extra slides
@@ -817,7 +817,7 @@ _FTS_ADD: str = """
             SELECT fts_id, NEW.caption FROM posts_fts_ids WHERE post_id = NEW.id;"""
 
 
-def _migrate_search_index(con: sqlite3.Connection) -> None:
+def migrate_search_index(con: sqlite3.Connection) -> None:
     """Add the caption search index, kept in step by triggers, and fill it from the stored posts.
 
     It's keyed through posts_fts_ids because posts has no INTEGER PRIMARY KEY: VACUUM and INSERT OR
@@ -848,7 +848,7 @@ def _migrate_search_index(con: sqlite3.Connection) -> None:
     )
 
 
-def _migrate_story_search(con: sqlite3.Connection) -> None:
+def migrate_story_search(con: sqlite3.Connection) -> None:
     """Add the story text search index, kept in step by triggers. A story's id is its only key, so it is
     an UNINDEXED column here; the few stories RETAIN_DAYS keeps make deleting by it cheap."""
     con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS stories_fts USING fts5(text, story_id UNINDEXED)")
@@ -863,22 +863,22 @@ def _migrate_story_search(con: sqlite3.Connection) -> None:
     con.execute("INSERT INTO stories_fts (text, story_id) SELECT text, id FROM stories WHERE text <> ''")
 
 
-def _migrate_updated_at(con: sqlite3.Connection) -> None:
+def migrate_updated_at(con: sqlite3.Connection) -> None:
     """Give rows from before posts.updated_at existed the time they were first seen."""
     con.execute("UPDATE posts SET updated_at = scraped_at WHERE updated_at IS NULL")
 
 
 MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
-    _migrate_dedupe,
-    _migrate_accounts,
-    _migrate_story_retention,
-    _migrate_drop_media_post_index,
-    _migrate_rehash,
-    _migrate_alt_hash,
-    _migrate_merge_twins,
-    _migrate_search_index,
-    _migrate_updated_at,
-    _migrate_story_search,
+    migrate_dedupe,
+    migrate_accounts,
+    migrate_story_retention,
+    migrate_drop_media_post_index,
+    migrate_rehash,
+    migrate_alt_hash,
+    migrate_merge_twins,
+    migrate_search_index,
+    migrate_updated_at,
+    migrate_story_search,
 )
 
 

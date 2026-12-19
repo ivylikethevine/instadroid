@@ -40,6 +40,13 @@ def json_object(r: Response) -> dict[str, Json]:
     return body
 
 
+def json_items(r: Response) -> list[Json]:
+    """A JSON Feed response's items."""
+    items: Json = json_object(r)["items"]
+    assert isinstance(items, list)
+    return items
+
+
 def json_at(value: Json, *path: str) -> Json:
     """value[path[0]][path[1]]..., where every step must be an object."""
     key: str
@@ -74,6 +81,38 @@ def sql_strs(cur: sqlite3.Cursor) -> list[str]:
 def sql_rows(cur: sqlite3.Cursor) -> list[tuple[SqlValue, ...]]:
     """Every remaining row as a tuple."""
     return [sqlrows.values(row) for row in sqlrows.fetch_all(cur)]
+
+
+def post_row(con: sqlite3.Connection, post_id: str) -> sqlite3.Row:
+    """The stored post `post_id`, which must exist."""
+    return fetch_row(con.execute("SELECT * FROM posts WHERE id = ?", (post_id,)))
+
+
+def legacy_db(columns: str = "") -> sqlite3.Connection:
+    """A database from before the migrations at config.DB_PATH (conftest's `db_paths`), open for seeding:
+    a posts table without posted_at or updated_at, unless `columns` adds them."""
+    con: sqlite3.Connection = sqlite3.connect(config.DB_PATH)
+    con.execute(
+        f"""CREATE TABLE posts (
+            id TEXT PRIMARY KEY, username TEXT NOT NULL, kind TEXT, posted_date TEXT,
+            caption TEXT, media_file TEXT, scraped_at TEXT NOT NULL,
+            hash TEXT, url TEXT, place TEXT{columns}
+        )"""
+    )
+    return con
+
+
+def reopen_at(con: sqlite3.Connection, migration: Callable[[sqlite3.Connection], None]) -> sqlite3.Connection:
+    """Close `con` as a database that has run every migration before `migration`, and open it again with
+    db_init(), which runs that one and every later one."""
+    con.execute(f"PRAGMA user_version = {db.MIGRATIONS.index(migration)}")
+    con.commit()
+    con.close()
+    return db.db_init()
+
+
+def fully_migrated(con: sqlite3.Connection) -> bool:
+    return sqlrows.scalar(con.execute("PRAGMA user_version")) == len(db.MIGRATIONS)
 
 
 def _is_queue[T](reply: T | list[T]) -> TypeIs[list[T]]:
@@ -154,6 +193,15 @@ def insert_post(
             place, ts if dated else None, ts, permalink_attempts,
         ),
     )  # fmt: skip
+    con.commit()
+
+
+def insert_slide(
+    con: sqlite3.Connection, post_id: str, idx: int, media_file: str, *, media: bytes | None = b"x"
+) -> None:
+    """A carousel slide of `post_id` in the media table, its file written as insert_post() writes one."""
+    _write_media(media_file, media)
+    con.execute("INSERT INTO media (post_id, idx, file) VALUES (?, ?, ?)", (post_id, idx, media_file))
     con.commit()
 
 

@@ -51,9 +51,12 @@ served by `pages.yml`; the badge turns bright green at that same `fail_under`.
 - `close_databases` closes every connection `db_init()` opened at the test's teardown, rather than
   leaving it to garbage collection and a `ResourceWarning`.
 
-Three more are opt-in: `fast_offline`, the device-flow setup (paths under `tmp_path`, test credentials,
-and no pauses: a sleep moves `time.time()` on instead of waiting), `con`, a fresh database, and
-`poll_window`, a fixed poll interval and retry schedule.
+The rest are opt-in: `fast_offline`, the device-flow setup (paths under `tmp_path`, test credentials,
+and no pauses: a sleep moves `time.time()` on instead of waiting); `con`, a fresh database with the
+scraper's schema (a copy of one `db_init()` built once per session), in `db_paths`' layout, which a
+migration test uses alone; `scraper_app`, the feed server over `con`'s database; and `poll_window`, a
+fixed poll interval and retry schedule. `tests/feedclient.py`'s `make_app()` builds the feed server over
+a hand-written older schema instead.
 
 ## Tier 2: static contracts
 
