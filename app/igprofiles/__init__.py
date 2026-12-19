@@ -15,15 +15,13 @@ import importlib
 import re
 from pathlib import Path
 
-from .base import BaseProfile, major_of
+from .base import BUILD, BaseProfile, build_major, major_of
 
 MIN_MAJOR: int = 424  # oldest Instagram version this project supports: the lowest profile's major
 # The build installed when nothing more specific is asked for (auto-install, `scraper.py install`,
 # `new-profile restore`). Pinned, so validating a newer build doesn't change what gets installed.
 # None means the newest validated build. tests/test_profiles.py checks it's a validated build.
 DEFAULT_BUILD: str | None = "450.0.0.50.77"
-# A full build, "446.0.0.49.77"; group 1 is its major.
-BUILD: re.Pattern[str] = re.compile(r"\b(\d{3})\.\d+\.\d+\.\d+\.\d+\b")
 _NAME: re.Pattern[str] = re.compile(r"^v(\d{3})$")
 ROOT: Path = Path(__file__).parent
 
@@ -72,32 +70,35 @@ def load(name: str) -> BaseProfile:
         raise ValueError(f"{name} Profile is missing {', '.join(missing)}")
     if profile.name != name:
         raise ValueError(f"igprofiles/{name}/ defines major={profile.major}, expected {int(m.group(1))}")
-    below: list[str]
-    if below := [b for b in profile.own_validated if (major_of(b) or 0) < profile.major]:
-        raise ValueError(f"{name} lists validated builds below {profile.major}: {', '.join(below)}")
+    wrong: list[str]
+    if wrong := [b for b in profile.validated if not BUILD.fullmatch(b)]:
+        raise ValueError(f"{name} lists validated builds that aren't full builds: {', '.join(wrong)}")
+    if wrong := [b for b in profile.validated if build_major(b) < profile.major]:
+        raise ValueError(f"{name} lists validated builds below {profile.major}: {', '.join(wrong)}")
     return profile
 
 
-def covering(major: int | None) -> str | None:
+def covering(major: int | None, clamp: bool = False) -> str | None:
     """The profile that handles Instagram `major`: the highest one at or below it. None when `major`
-    is None or below every profile."""
+    is None, or below every profile unless `clamp`, which gives the lowest one then."""
     if major is None:
         return None
-    return next((n for n in reversed(available()) if int(n[1:]) <= major), None)
+    names: list[str] = available()
+    return next((n for n in reversed(names) if int(n[1:]) <= major), names[0] if clamp else None)
 
 
 def newest_build(profile: str | None = None) -> str | None:
     """The newest validated build of `profile`, or across every profile: default_build()'s fallback, and
     what check_new_builds.py compares APKPure against. None if nothing is validated."""
     names: list[str] = [normalize(profile)] if profile else available()
-    builds: list[str] = [b for n in names for b in load(n).own_validated]
+    builds: list[str] = [b for n in names for b in load(n).validated]
     return max(builds, key=version_key) if builds else None
 
 
 def default_build(profile: str | None = None) -> str | None:
     """The build to install by default: DEFAULT_BUILD, unless `profile` is given and hasn't validated
     it, then the newest validated build (of `profile`, or of any profile)."""
-    if DEFAULT_BUILD and (profile is None or DEFAULT_BUILD in load(profile).own_validated):
+    if DEFAULT_BUILD and (profile is None or DEFAULT_BUILD in load(profile).validated):
         return DEFAULT_BUILD
     return newest_build(profile)
 
@@ -126,17 +127,11 @@ def select(requested: str = "", installed: str | None = None) -> tuple[BaseProfi
             return load(requested), None
         except ValueError as e:
             warning = f"IG_PROFILE={requested!r}: {e}; choosing by installed version instead"
-    names: list[str] = available()
-    name: str | None = covering(major_of(installed))
-    if name is None:
-        if major_of(installed) is not None:
-            below: str = (
-                f"Instagram {installed} is older than the oldest profile ({names[0]}); using it anyway"
-            )
-            warning = f"{warning}; {below}" if warning else below
-            name = names[0]
-        else:
-            name = names[-1]
+    major: int | None = major_of(installed)
+    name: str = covering(major, clamp=True) or available()[-1]  # the newest when the version is unknown
+    if major is not None and int(name[1:]) > major:
+        below: str = f"Instagram {installed} is older than the oldest profile ({name}); using it anyway"
+        warning = f"{warning}; {below}" if warning else below
     return load(name), warning
 
 

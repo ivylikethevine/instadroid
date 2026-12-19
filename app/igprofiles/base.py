@@ -8,11 +8,34 @@ from typing import Literal
 # the value types below rather than `object`. typing.TypedDict only accepts it from Python 3.15.
 from typing_extensions import TypedDict
 
+# A full build, "446.0.0.49.77"; group 1 is its major.
+BUILD: re.Pattern[str] = re.compile(r"\b(\d{3})\.\d+\.\d+\.\d+\.\d+\b")
+
 
 def major_of(version: str | None) -> int | None:
     """446 for "446.0.0.49.77"; None when there's no version (not installed) or it's unparseable."""
     m: re.Match[str] | None = re.match(r"(\d+)\.", version or "")
     return int(m.group(1)) if m else None
+
+
+def build_major(build: str) -> int:
+    """446 for the full build "446.0.0.49.77" (a profile's validated builds are: igprofiles.load())."""
+    return int(build.split(".", 1)[0])
+
+
+# How a string-valued selector key is compared with a dump node, from its name (screens.key_matches()):
+# by resource-id, by class name, as the start of a text or content-desc, or as the whole of one.
+type MatchKind = Literal["id", "class", "prefix", "text"]
+
+
+def match_kind(key: str) -> MatchKind:
+    if key.endswith(("_id", "_ids")):
+        return "id"
+    if key.endswith("_class"):
+        return "class"
+    if key.endswith("_prefix"):
+        return "prefix"
+    return "text"
 
 
 # How a major version stands with a profile (BaseProfile.verification()).
@@ -145,7 +168,7 @@ class BaseProfile:
       selectors    the full Selectors dict the scraper reads through SELECTORS
       validated    the exact builds a live baseline run and replay fixtures showed it handles
                    (devtools/new_profile.py validate). Declared on each profile's own class, never
-                   inherited: a new profile starts with none. Their major versions are confirmed;
+                   inherited (__init_subclass__): a new profile starts with none. Their majors are confirmed;
                    the ones between two of them are suspected to work (verification()).
 
     Behavior overrides: a profile can replace any instadroid function marked @versioned by defining a
@@ -162,27 +185,43 @@ class BaseProfile:
     validated: tuple[str, ...] = ()
     notes: str = ""  # free text shown by `scraper.py profiles`
 
+    def __init_subclass__(cls) -> None:
+        """A profile that doesn't declare `validated` has none: the builds validated with the profile it
+        subclasses aren't its own."""
+        super().__init_subclass__()
+        if "validated" not in vars(cls):
+            cls.validated = ()
+
     @property
     def name(self) -> str:
         return f"v{self.major}"
 
     @property
-    def own_validated(self) -> tuple[str, ...]:
-        """The builds validated with this profile itself, not inherited from the one it subclasses."""
-        return self.validated if "validated" in vars(type(self)) else ()
+    def parent(self) -> BaseProfile | None:
+        """The profile this one subclasses (v424 for a v447 forked from it), or None for the root profile."""
+        parents: list[type[BaseProfile]] = [
+            c
+            for c in type(self).__mro__[1:]
+            if c is not BaseProfile and issubclass(c, BaseProfile) and "major" in vars(c)
+        ]
+        return parents[0]() if parents else None
+
+    @property
+    def validated_majors(self) -> list[int]:
+        """The major versions of the validated builds, ascending."""
+        return sorted({build_major(b) for b in self.validated})
 
     def suspected(self) -> list[tuple[int, int]]:
         """The ranges of major versions between two validated ones, inclusive: both ends ran on this
         profile unchanged, so the builds between them are taken to, without a run of their own."""
-        majors: list[int] = sorted(set(filter(None, map(major_of, self.own_validated))))
-        return [(low + 1, high - 1) for low, high in pairwise(majors) if high - low > 1]
+        return [(low + 1, high - 1) for low, high in pairwise(self.validated_majors) if high - low > 1]
 
     def verification(self, major: int | None) -> Verification | None:
         """How `major` stands with this profile: "confirmed" when one of its builds is validated,
         "suspected" when it lies between two that are, None when nothing says it works."""
         if major is None:
             return None
-        if any(major_of(b) == major for b in self.own_validated):
+        if major in self.validated_majors:
             return "confirmed"
         return "suspected" if any(low <= major <= high for low, high in self.suspected()) else None
 

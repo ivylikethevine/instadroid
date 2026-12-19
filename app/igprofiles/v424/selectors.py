@@ -9,6 +9,9 @@ import re
 
 from igprofiles.base import Selectors
 
+# A post's age as a card shows it: "21 hours ago", "August 29", "March 3, 2025", "Yesterday".
+_DATE: str = r"\d+ (?:second|minute|hour|day|week)s? ago|[A-Z][a-z]+ \d{1,2}(?:, \d{4})?|Yesterday"
+
 SELECTORS: Selectors = {
     # Every feed card has a header ViewGroup whose content-desc reads e.g.
     #   "some.artist posted a video in Rich's Diner 21 hours ago"
@@ -17,7 +20,7 @@ SELECTORS: Selectors = {
     "header_id": "row_feed_profile_header",
     "header_desc": re.compile(
         r"^(?P<user>[\w.]+) posted (?:an? )?(?P<kind>\w+)(?: in (?P<place>.+?))?"
-        r" (?P<date>\d+ (?:second|minute|hour|day|week)s? ago|[A-Z][a-z]+ \d{1,2}(?:, \d{4})?|Yesterday)$"
+        rf" (?P<date>{_DATE})$"
     ),
     # Resource-id substrings marking the media area of a card (used for the screenshot crop).
     "media_ids": (
@@ -30,9 +33,7 @@ SELECTORS: Selectors = {
     "media_alt": re.compile(r"^(Photo|Video|Reel|Image|Carousel)\b", re.I),
     # Caption widget ("<user> text… more"), share button, and the share sheet's Copy link entry.
     "caption_class": "com.instagram.ui.widget.textview.IgTextLayoutView",
-    "timestamp": re.compile(
-        r"^(\d+ (?:second|minute|hour|day|week)s? ago|[A-Z][a-z]+ \d{1,2}(?:, \d{4})?|Yesterday)$"
-    ),
+    "timestamp": re.compile(rf"^({_DATE})$"),
     # Map the media description's leading word to the header's kind vocabulary.
     "alt_kind": {
         "reel": "video",

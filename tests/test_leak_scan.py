@@ -67,7 +67,7 @@ def test_collect_reads_databases_media_dumps_and_env(
     env_file: Path = tmp_path / "other.env"
     env_file.write_text(f"IG_USERNAME_FILE={secret}\n")
     found: dict[str, str] = leak_scan.collect(
-        [data, tmp_path / "missing"], [env, env_file, tmp_path / "no.env"]
+        [data, tmp_path / "missing"], [env, env_file, tmp_path / "no.env"], ALLOWED
     )
     assert found == {
         "real.poster": "username",
@@ -83,6 +83,15 @@ def test_collect_reads_databases_media_dumps_and_env(
         "file_owner": "username",
     }
     assert "no data directory at" in capsys.readouterr().err
+
+
+def test_an_env_the_app_would_refuse_is_skipped_with_a_note(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env: Path = tmp_path / ".env"
+    env.write_text(f"IG_USERNAME=env_owner\nIG_USERNAME_FILE={tmp_path / 'name'}\n")
+    assert leak_scan.from_env(env) == {}
+    assert "both IG_USERNAME and IG_USERNAME_FILE are set" in capsys.readouterr().err
 
 
 def test_a_dump_gives_only_personal_kinds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -176,6 +185,11 @@ def test_the_tree_and_the_history_are_searched(repo: Path) -> None:
     assert leak_scan.scan_tree(scanner, repo) == []
     findings: list[Finding] = leak_scan.scan_history(scanner, repo)
     assert [(f.where.split(" ", 1)[1], f.text) for f in findings] == [("notes.md", "real.poster")]
+
+
+def test_a_failed_history_read_raises(tmp_path: Path) -> None:
+    with pytest.raises(subprocess.CalledProcessError):
+        leak_scan.scan_history(Scanner({}, ALLOWED), tmp_path)  # not a repository
 
 
 def test_main_reports_and_exits_1_on_a_finding(

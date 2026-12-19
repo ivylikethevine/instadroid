@@ -92,7 +92,7 @@ def _print_profiles() -> None:
         p: BaseProfile = load_profile(name)
         covers: str = f"{p.major}-{int(following[1:]) - 1}" if following else f"{p.major} and newer"
         active: str = " (active)" if p.name == versioning.PROFILE.name else ""
-        confirmed: str = ", ".join(sorted(p.own_validated, key=version_key)) or "none yet"
+        confirmed: str = ", ".join(sorted(p.validated, key=version_key)) or "none yet"
         suspected: str = (
             ", ".join(str(low) if low == high else f"{low}-{high}" for low, high in p.suspected()) or "none"
         )

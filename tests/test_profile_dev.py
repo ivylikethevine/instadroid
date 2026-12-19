@@ -229,10 +229,10 @@ def test_fork_creates_an_empty_profile_subclassing_the_covering_one(scratch_prof
     path: Path = new_profile.fork("499.0.0.34.72", root=scratch_profiles, today=date(2026, 9, 14))
     assert path == scratch_profiles / "v499"
     profile: igprofiles.BaseProfile = igprofiles.load("v499")
-    assert (profile.major, profile.own_validated) == (499, ())
+    assert (profile.major, profile.validated) == (499, ())
     assert isinstance(profile, type(V424))
     assert profile.selectors == V424.selectors and profile.selectors is not V424.selectors
-    parent: igprofiles.BaseProfile | None = new_profile.parent_of(profile)
+    parent: igprofiles.BaseProfile | None = profile.parent
     assert parent is not None and parent.name == "v424"
     assert new_profile.covering_profile("499.0.0.34.72").name == "v499"  # it now covers 499
     assert not versioning._unknown_hooks(profile)
@@ -711,13 +711,19 @@ def test_pseudonymize_covers_the_story_tray_and_the_following_list() -> None:
     assert "user1" in rows and "user2" in rows
 
 
+def test_pseudonymize_leaves_a_screen_with_no_names_as_it_is() -> None:
+    assert 'text="Home"' in promote_dump.pseudonymize(hierarchy(node(text="Home")))
+
+
 def test_promote_writes_nothing_when_scrubbing_changes_the_parse(
     scratch_profiles: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def scrub_everything(xml: str) -> str:
-        return hierarchy()
+    def scrub_everything(root: etree._Element, names: dict[str, str]) -> None:
+        child: etree._Element
+        for child in list(root):
+            root.remove(child)
 
-    monkeypatch.setattr(promote_dump, "pseudonymize", scrub_everything)
+    monkeypatch.setattr(promote_dump, "_scrub", scrub_everything)
     dump: Path = tmp_path / "001-feed_hierarchy.xml"
     dump.write_text(FEED_XML)
     with pytest.raises(ValueError, match="changed what the parsers find; not writing a fixture"):

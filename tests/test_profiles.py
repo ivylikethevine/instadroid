@@ -89,6 +89,12 @@ class _ValidatedBelowMajor(BaseProfile):
     validated: tuple[str, ...] = ("446.0.0.49.77",)
 
 
+class _ValidatedNotABuild(BaseProfile):
+    major: int = 447
+    selectors: Selectors = ROOT.selectors
+    validated: tuple[str, ...] = ("447",)
+
+
 class _DeclaresNothing(BaseProfile):
     notes: str = "declares nothing"
 
@@ -98,10 +104,17 @@ class _DeclaresNothing(BaseProfile):
     [
         (_WrongMajor, "defines major=446, expected 447"),
         (_ValidatedBelowMajor, "validated builds below 447: 446.0.0.49.77"),
+        (_ValidatedNotABuild, "validated builds that aren't full builds: 447"),
         (_DeclaresNothing, "v447 Profile is missing major, selectors"),
         (None, r"must define Profile\(BaseProfile\)"),
     ],
-    ids=["wrong_major", "validated_below_major", "no_major_or_selectors", "no_profile_class"],
+    ids=[
+        "wrong_major",
+        "validated_below_major",
+        "validated_not_a_build",
+        "no_major_or_selectors",
+        "no_profile_class",
+    ],
 )
 def test_load_rejects_a_bad_profile_directory(
     monkeypatch: pytest.MonkeyPatch, profile_cls: type[BaseProfile] | None, match: str
@@ -146,13 +159,13 @@ def test_covering_is_the_highest_profile_at_or_below(
 
 
 def test_newest_build_is_the_newest_validated_build_of_any_profile() -> None:
-    every: list[str] = [b for n in igprofiles.available() for b in igprofiles.load(n).own_validated]
+    every: list[str] = [b for n in igprofiles.available() for b in igprofiles.load(n).validated]
     assert igprofiles.newest_build() == max(every, key=version_key)
-    assert igprofiles.newest_build("v424") == max(ROOT.own_validated, key=version_key)
+    assert igprofiles.newest_build("v424") == max(ROOT.validated, key=version_key)
 
 
 def test_the_default_build_is_a_validated_build() -> None:
-    every: list[str] = [b for n in igprofiles.available() for b in igprofiles.load(n).own_validated]
+    every: list[str] = [b for n in igprofiles.available() for b in igprofiles.load(n).validated]
     assert igprofiles.DEFAULT_BUILD is None or igprofiles.DEFAULT_BUILD in every
     assert igprofiles.default_build() == (igprofiles.DEFAULT_BUILD or igprofiles.newest_build())
 
@@ -170,7 +183,7 @@ def test_validated_builds_are_not_inherited() -> None:
     class Profile(type(ROOT)):
         major: int = 447
 
-    assert Profile().own_validated == () and Profile().validated == ROOT.validated
+    assert Profile().validated == () and ROOT.validated
 
 
 def test_select_follows_the_installed_version_and_ig_profile_overrides_it() -> None:
@@ -206,7 +219,7 @@ def test_every_profile_meets_the_contract(name: str) -> None:
     following: str | None = names[names.index(name) + 1] if name != names[-1] else None
     assert profile.major >= igprofiles.MIN_MAJOR
     build: str
-    for build in profile.own_validated:  # each validated build is one this profile actually covers
+    for build in profile.validated:  # each validated build is one this profile actually covers
         assert igprofiles.covering(major_of(build)) == name, build
     # Every selector key the scraper reads must exist, so a profile can't silently drop one.
     assert set(ROOT.selectors) <= set(profile.selectors), set(ROOT.selectors) - set(profile.selectors)
@@ -301,7 +314,7 @@ def test_a_suspected_build_runs_without_a_warning(
 def test_activate_profile_warns_about_an_unvalidated_major(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "IG_PROFILE", "")
     versioning.activate_profile("999.0.0.1.1")
-    newest: str = max(versioning.PROFILE.own_validated, key=version_key)
+    newest: str = max(versioning.PROFILE.validated, key=version_key)
     expected: str = (
         f"Instagram 999.0.0.1.1 hasn't been validated with profile {versioning.PROFILE.name}"
         f" (newest validated: {newest}; see docs/PROFILES.md)"
