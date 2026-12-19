@@ -6,7 +6,9 @@ import hashlib
 import re
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import TracebackType
 from typing import Protocol, Self
 from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
@@ -39,6 +41,53 @@ def resized(
 
 def log(*a: object) -> None:
     print(datetime.now().strftime("%H:%M:%S"), *a, flush=True)
+
+
+# The warnings for the current run's record (runs.warning): kept by warn() from wherever they arise (an
+# update while opening the feed, a stop reason, a failed backup), taken at the end by take_warnings().
+_warnings: list[str] = []
+
+
+def warn(warning: str, logged: str | None = None) -> None:
+    """Log a warning (as `logged` when the log says it differently, not at all when that is "") and keep
+    it, once, for the current run's record."""
+    if logged != "":
+        log(logged if logged is not None else f"WARN: {warning}")
+    if warning not in _warnings:
+        _warnings.append(warning)
+
+
+def take_warnings() -> list[str]:
+    """The warnings kept since the last call, which clears them."""
+    taken: list[str] = _warnings.copy()
+    _warnings.clear()
+    return taken
+
+
+# A file name's UTC time: fixed width, so such names sort by time.
+STAMP_FORMAT: str = "%Y%m%dT%H%M%SZ"
+
+
+def utc_stamp(now: datetime | None = None) -> str:
+    return (now or datetime.now(UTC)).strftime(STAMP_FORMAT)
+
+
+def files_in(directory: Path, pattern: str) -> list[Path]:
+    """The files in `directory` matching `pattern`, sorted by name; none when it doesn't exist."""
+    return sorted(directory.glob(pattern)) if directory.is_dir() else []
+
+
+def write_then_rename(dest: Path, fill: Callable[[Path], object]) -> None:
+    """Have `fill` write `dest` under a `.part` name beside it, then rename it into place, so an
+    interruption never leaves half a file under the real name."""
+    partial: Path = dest.with_name(dest.name + ".part")
+    fill(partial)
+    partial.replace(dest)
+
+
+def data_lines(path: Path) -> list[str]:
+    """The lines of a data file shipped with the code, less blank ones and `#` comments."""
+    return [line for line in path.read_text().splitlines() if line.strip() and not line.startswith("#")]
 
 
 def older_than(value: SqlValue, days: float) -> bool:

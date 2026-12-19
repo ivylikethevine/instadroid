@@ -19,7 +19,7 @@ from shared import env
 from uiautomator2.exceptions import DeviceError as U2DeviceError
 
 from . import config, recording, tune, uidevice, versioning
-from .common import log
+from .common import log, utc_stamp
 from .versioning import SELECTORS, versioned
 
 
@@ -156,7 +156,7 @@ def connect_device() -> uidevice.Device:
     tune.tune_device(d)  # once per process; a no-op on an already-tuned device
     versioning.activate_profile(instagram_version(d))
     if config.RECORD_DIR:
-        tape: Path = Path(config.RECORD_DIR) / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        tape: Path = Path(config.RECORD_DIR) / utc_stamp()
         log("recording this run to", tape)
         return recording.Recorder(d, tape)
     return d

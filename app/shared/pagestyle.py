@@ -1,5 +1,5 @@
 """The CSS every plain-HTML page starts from (/status, /browse, /subscribe and the static export), and
-the page and table frames the feed server's pages share."""
+the page and table frames they share."""
 
 from html import escape
 
@@ -22,7 +22,7 @@ def page(
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">{head}
 <title>{escape(title)}</title><style>{style}</style></head>
-<body><p>{nav}</p>
+<body>{f"<p>{nav}</p>" if nav else ""}
 <h1>{escape(heading or title)}</h1>
 {body}
 </body></html>"""

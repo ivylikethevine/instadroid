@@ -4,13 +4,13 @@ import heapq
 import math
 import sqlite3
 from collections.abc import Sequence
-from pathlib import Path
 from typing import NamedTuple, Protocol
 
 from PIL import Image, ImageChops, ImageFile, ImageFilter, ImageStat
 from shared import sqlrows
+from shared.sqlrows import SqlValue
 
-from . import config, retention
+from . import config
 from .common import log, resized
 
 # The reshare sticker is centred across the frame at any height, by default 88% of the frame wide;
@@ -236,55 +236,92 @@ def find_reshared(frame: Frame, posts: Sequence[PostImage]) -> tuple[PostImage, 
     return best
 
 
-# A file's mtime in nanoseconds and its thumbnails; None for an image too featureless to place.
-type _Thumbnails = tuple[int, PostImage | None]
+# Every stored post's cover and slides, with the thumbnails post_thumbnails (instadroid/db.py) holds for
+# each file: none yet (a NULL `known`), or NULL images for one too featureless to place.
+_POST_FILES: str = (
+    "SELECT f.post_id, f.file, t.file IS NOT NULL AS known, t.coarse_width, t.coarse, t.coarse_height,"
+    " t.fine_width, t.fine, t.fine_height FROM (SELECT id AS post_id, media_file AS file FROM posts"
+    " WHERE media_file IS NOT NULL UNION ALL SELECT post_id, file FROM media) f"
+    " LEFT JOIN post_thumbnails t ON t.file = f.file"
+)
 
-# Thumbnails of the files read on the last pass, by file name. Each costs about 4 KiB of RSS, so the
-# cap keeps what stays resident between runs to about a quarter of the app container's 256 MiB. Every
-# pass reads every file, so a file past the cap is simply decoded each time.
-THUMBNAIL_CACHE_MAX: int = 16_000
-_thumbnails: dict[str, _Thumbnails] = {}
+
+def _from_row(post_id: str, row: sqlite3.Row) -> PostImage | None:
+    """The thumbnails a _POST_FILES row holds, or None for a featureless image."""
+    coarse: SqlValue = sqlrows.cell(row, "coarse")
+    fine: SqlValue = sqlrows.cell(row, "fine")
+    if not isinstance(coarse, bytes) or not isinstance(fine, bytes):
+        return None
+    return PostImage(
+        post_id,
+        Image.frombytes("L", (COARSE_WIDTH, sqlrows.must_int(row, "coarse_height")), coarse),
+        Image.frombytes("L", (FINE_WIDTH, sqlrows.must_int(row, "fine_height")), fine),
+    )
 
 
-def _read_thumbnails(post_id: str, name: str) -> _Thumbnails:
-    """A stored file's thumbnails, decoding it only when its mtime has changed. Raises OSError for a
-    file pruned from disk or no longer an image."""
-    path: Path = config.MEDIA_DIR / name
-    mtime: int = path.stat().st_mtime_ns
-    cached: _Thumbnails | None = _thumbnails.get(name)
-    if cached and cached[0] == mtime:
-        return cached
+def _read_file(post_id: str, name: str) -> PostImage | None:
+    """A stored file's thumbnails, decoded from it. Raises OSError for a file pruned from disk or no
+    longer an image."""
     img: ImageFile.ImageFile
-    with Image.open(path) as img:
-        return mtime, post_image(post_id, img)
+    with Image.open(config.MEDIA_DIR / name) as img:
+        return post_image(post_id, img)
 
 
 def _post_images(con: sqlite3.Connection) -> list[PostImage]:
-    """Every stored post's cover and slides that can still be read. What the pass didn't read leaves
-    the cache, so it never outlives a stored file."""
-    global _thumbnails
-    rows: list[sqlite3.Row] = sqlrows.fetch_all(
-        con.execute(
-            "SELECT id, media_file FROM posts WHERE media_file IS NOT NULL"
-            " UNION ALL SELECT post_id, file FROM media"
-        )
-    )
+    """Every stored post's cover and slides that can be searched for. A media file never changes once
+    stored, so each is decoded once, its thumbnails kept in post_thumbnails; those of a file no row names
+    any more are dropped."""
+    cur: sqlite3.Cursor = con.execute(_POST_FILES)
     posts: list[PostImage] = []
-    kept: dict[str, _Thumbnails] = {}
-    row: sqlite3.Row
-    for row in rows:
-        post_id: str = sqlrows.must_str(row, 0)
-        name: str = sqlrows.must_str(row, 1)
-        try:
-            read: _Thumbnails = _read_thumbnails(post_id, name)
-        except OSError:
-            continue
-        if len(kept) < THUMBNAIL_CACHE_MAX:
-            kept[name] = read
-        if read[1]:
-            posts.append(read[1]._replace(post_id=post_id))
-    _thumbnails = kept
+    new: dict[str, PostImage | None] = {}
+    row: sqlite3.Row | None
+    while (row := sqlrows.fetch_one(cur)) is not None:
+        post_id: str = sqlrows.must_str(row, "post_id")
+        name: str = sqlrows.must_str(row, "file")
+        found: PostImage | None
+        if sqlrows.cell(row, "known") and (
+            sqlrows.cell(row, "coarse_width"),
+            sqlrows.cell(row, "fine_width"),
+        ) == (COARSE_WIDTH, FINE_WIDTH):  # thumbnails of the sizes searched with now
+            found = _from_row(post_id, row)
+        elif name in new:
+            found = new[name]
+        else:
+            try:
+                found = new[name] = _read_file(post_id, name)
+            except OSError:
+                continue
+        if found:
+            posts.append(found._replace(post_id=post_id))
+    con.executemany(
+        "INSERT OR REPLACE INTO post_thumbnails"
+        " (file, coarse_width, coarse, coarse_height, fine_width, fine, fine_height) VALUES (?,?,?,?,?,?,?)",
+        [(name, *_blobs(found)) for name, found in new.items()],
+    )
+    con.execute(
+        "DELETE FROM post_thumbnails WHERE file NOT IN"
+        " (SELECT media_file FROM posts WHERE media_file IS NOT NULL UNION SELECT file FROM media)"
+    )
+    con.commit()
     return posts
+
+
+type _Blobs = tuple[int, bytes | None, int | None, int, bytes | None, int | None]
+
+
+def _blobs(found: PostImage | None) -> _Blobs:
+    """(coarse width, coarse, its height, fine width, fine, its height) as post_thumbnails stores them;
+    the images NULL for a featureless one."""
+    if found is None:
+        return COARSE_WIDTH, None, None, FINE_WIDTH, None, None
+    return (
+        COARSE_WIDTH,
+        found.coarse.tobytes(),
+        found.coarse.height,
+        FINE_WIDTH,
+        found.fine.tobytes(),
+        found.fine.height,
+    )
 
 
 def drop_reshared_stories(con: sqlite3.Connection, since: str) -> int:
@@ -316,8 +353,7 @@ def drop_reshared_stories(con: sqlite3.Connection, since: str) -> int:
         if not frame.plain_around(found[1], fine.height / fine.width):
             continue
         con.execute("DELETE FROM stories WHERE id = ?", (sqlrows.must_str(row, 0),))
-        con.commit()
-        retention.discard_media(media_file)
+        con.commit()  # its file goes in the run's orphan sweep, which follows
         dropped += 1
         log(f"story for {sqlrows.must_str(row, 1)}: only reshares stored post {found[0].post_id}; discarding")
     return dropped

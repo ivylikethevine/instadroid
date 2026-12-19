@@ -2,6 +2,7 @@
 failed."""
 
 import subprocess
+from typing import IO
 
 from . import config
 
@@ -14,6 +15,23 @@ def adb_call(args: list[str], addr: str, timeout: float) -> subprocess.Completed
         text=True,
         errors="replace",
         timeout=timeout,
+    )
+
+
+def adb_to_file(
+    args: list[str], addr: str, timeout: float, out: IO[bytes]
+) -> subprocess.CompletedProcess[bytes]:
+    """adb_call() with its stdout written to `out` as bytes (an archive, say) rather than kept."""
+    return subprocess.run(
+        ["adb", "-s", addr, *args], stdout=out, stderr=subprocess.PIPE, timeout=timeout, check=False
+    )
+
+
+def adb_connect(addr: str, timeout: float = 15) -> None:
+    """`adb connect <addr>`, whatever it answers: the command after it tells whether it took. Raises
+    OSError when adb can't run, TimeoutExpired when it hangs."""
+    _: subprocess.CompletedProcess[bytes] = subprocess.run(
+        ["adb", "connect", addr], capture_output=True, timeout=timeout, check=False
     )
 
 

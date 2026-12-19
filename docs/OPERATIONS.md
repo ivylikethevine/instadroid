@@ -158,8 +158,9 @@ instead of getting cached away as a 304.
 Posts (and their media) older than `RETAIN_DAYS` (default 60, `0` keeps everything) are deleted at
 the end of every scrape, along with any media file no row references any more, so disk use stays
 flat. A carousel's extra slides (beyond the cover, which stays in the same row as before) live in a
-small `media` table and are deleted alongside their post; avatars live in their own `media/avatars`
-subdirectory, one file per account, untouched by this cleanup. If `MEDIA_MAX_MB` is set, the oldest
+small `media` table and are deleted alongside their post. That end-of-run sweep covers
+`media/avatars` (one file per account) and `media/stories` too: a crop that was discarded, merged
+away or never stored, and an avatar left in an older format, go then. If `MEDIA_MAX_MB` is set, the oldest
 posts are removed after that (even if still within `RETAIN_DAYS`) until total size is back under the
 cap — worth setting once carousels are captured in full, since a single heavily-posting account can
 otherwise grow disk use with no bound but time. Debug dumps in `local/data/debug` are saved as JPEG

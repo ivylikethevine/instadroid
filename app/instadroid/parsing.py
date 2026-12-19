@@ -102,6 +102,14 @@ def restriction_text(xml: str) -> str | None:
     return None
 
 
+def sheet_shown(xml: str) -> bool:
+    """Whether a dump shows a share or bottom sheet: a node described as Copy link or another sheet
+    marker, or reading a sheet marker text. The markers navigation._sheet_open() looks for on the device."""
+    descriptions: set[str] = {SELECTORS["copy_link_desc"], *SELECTORS["sheet_markers_desc"]}
+    texts: set[str] = set(SELECTORS["sheet_markers_text"])
+    return any(n.get("content-desc") in descriptions or n.get("text") in texts for n in nodes(xml))
+
+
 _SHARED_HEADER: re.Pattern[str] = re.compile(r"^([\w.]+) and (?:([\w.]+)|\d+ others?)$")
 
 

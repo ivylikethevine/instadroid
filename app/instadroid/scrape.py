@@ -25,7 +25,6 @@ from . import (
     db,
     device,
     diagnostics,
-    install,
     navigation,
     ocr,
     parsing,
@@ -120,11 +119,10 @@ class _CardResult(Enum):
 
 @dataclass
 class _FeedRun:
-    """What one run carries from screen to screen of the feed."""
+    """What one run carries from screen to screen of the feed. Its warnings are common.warn()'s."""
 
     ig_version: str | None
     followed: set[str] | None  # the followed-accounts allowlist; None filters nothing
-    warnings: list[str]
     backfills_left: int
     new: int = 0
     seen_streak: int = 0
@@ -141,11 +139,6 @@ class _FeedRun:
     stat_cards: int = 0
     stat_captioned: int = 0
     stat_complete: int = 0
-
-    def warn(self, warning: str, logged: str | None = None) -> None:
-        """Log a warning (as `logged`, when the log says it differently) and record it on the run."""
-        log(logged if logged is not None else f"WARN: {warning}")
-        self.warnings.append(warning)
 
 
 # The methods a READER_REFRESH_URLS entry can name as its prefix (`PUT:https://...`).
@@ -271,16 +264,14 @@ def _store_post(
     dup: sqlite3.Row | None
     if dup := db.find_duplicate(con, p["username"], posted_at, precision, row["caption"]):
         merged: db.StoredPost
-        media_to_drop: str | None
-        merged, media_to_drop = db.merged_fields(dup, row, now)
+        merged, _ = db.merged_fields(dup, row, now)
         db.write_merged(con, sqlrows.must_str(dup, "id"), merged)
         con.commit()
-        # The stored cover wins, so this capture's extra slides are redundant too.
-        retention.discard_media(media_to_drop, *extra_media)
+        # The stored cover wins, so this capture's crops are left for the end of the run's orphan sweep
+        # (retention.prune_old_posts()), as is any crop not stored.
         log(f"merged duplicate: {p['username']} -> {merged['id']}")
         return "merged"
     if p["headless"] and posted_at is None and not url:
-        retention.discard_media(media, *extra_media)
         log(f"skipped {p['username']}'s header-less card: no date and no permalink to identify it by")
         return "skipped"
     if media and pid != h:  # crops were saved under the hash; name them after the permalink
@@ -441,12 +432,12 @@ def _reopen_after_empty_screens(d: uidevice.Device, run: _FeedRun, xml: str) -> 
     run, if that didn't help either."""
     diagnostics.dump_debug(d, f"empty_feed{int(run.feed_reopened)}", xml=xml)
     if run.feed_reopened:
-        run.warn(
+        common.warn(
             f"stopped early: {run.empty_streak} empty screens in a row after reopening",
             f"{run.empty_streak} empty screens again after reopening the feed; stopping (dump saved)",
         )
         return False
-    run.warn(
+    common.warn(
         f"reopened the feed after {run.empty_streak} empty screens in a row",
         f"{run.empty_streak} empty screens in a row; reopening the feed (dump saved)",
     )
@@ -497,9 +488,7 @@ def _check_permalink(
         # The link is this card's, and the post under it is another account's: a rename.
         db.note_rename_candidate(con, owner, p["username"], pid)
         note: str = f"{owner} now posts as {p['username']}? `scraper.py rename {owner} {p['username']}` moves its history"
-        log(f"WARN: {note} (seen on {pid})")
-        if note not in run.warnings:  # once a run, however many of its posts it's seen on
-            run.warnings.append(note)
+        common.warn(note, f"WARN: {note} (seen on {pid})")  # kept once, however many posts show it
     run.seen_streak += 1  # same post, under a caption form (or an edit) not stored yet
     db.remember_hash(con, pid, h)
     return "stored"
@@ -537,7 +526,6 @@ def _handle_card(
     if not url and run.link_failures[h] < config.PERMALINK_RETRIES:
         # The sheet sometimes fails to open; try again on a later screen.
         run.link_failures[h] += 1
-        retention.discard_media(media, *extra_media)
         return _CardResult.REDUMP
     if not _reopen_feed_if_left(d):  # else let the card be handled again where it appears
         run.this_run.add(h)
@@ -546,7 +534,6 @@ def _handle_card(
     if link == "stale":
         url, pid = None, h
     elif link == "stored":
-        retention.discard_media(media, *extra_media)
         return _CardResult.REDUMP
     run.seen_streak = 0
     outcome: StoreResult = _store_post(d, con, p, h, pid, url, media, extra_media, run.ig_version)
@@ -569,7 +556,7 @@ def _walk_feed(
     while run.screens < config.MAX_SCROLLS:
         reason: str | None
         if reason := _stop_reason(guard, clock):
-            run.warn(f"stopped early: {reason}", f"WARN: {reason}; stopping the run early")
+            common.warn(f"stopped early: {reason}", f"WARN: {reason}; stopping the run early")
             break
         xml: str = d.dump_hierarchy()
         navigation.check_restricted(d, xml)
@@ -608,7 +595,7 @@ def _finish_run(
                 f"renamed {old_name} to {new_name}: {db.rename_account(con, old_name, new_name)} post(s) moved"
                 " (the Following list has the new name and not the old)"
             )
-            run.warn(applied, applied)
+            common.warn(applied, applied)
     if new_stories:  # after the posts, so a post shared to a story minutes earlier is already stored
         new_stories -= reshare.drop_reshared_stories(con, stories_from)
     retention.prune_old_posts(con)
@@ -617,31 +604,31 @@ def _finish_run(
     try:  # before the pings, so a reader's fetch already has the text
         ocr.read_stories(con)
     except (OSError, sqlite3.Error) as e:  # optional text must never fail the scrape
-        run.warn(f"story OCR failed: {e}", f"WARN: story OCR failed: {e!r}")
+        common.warn(f"story OCR failed: {e}", f"WARN: story OCR failed: {e!r}")
     try:
         backup.backup_database(con)
     except (OSError, sqlite3.Error) as e:  # a full or read-only backup disk mustn't fail the scrape
-        run.warn(f"database backup failed: {e}", f"WARN: database backup failed: {e!r}")
+        common.warn(f"database backup failed: {e}", f"WARN: database backup failed: {e!r}")
     # Leave the app in a natural state (scrape_once() force-stops it right after)
     d.press("home")
     push_error: str | None
     if push_error := _ping_readers(run.new, new_stories):
-        run.warnings.append(push_error)
+        common.warn(push_error, "")  # send_best_effort() logged it
     if versioning.PROFILE_WARNING:  # read at the end: an auto-install mid-run re-resolves the profile
-        run.warnings.append(versioning.PROFILE_WARNING)
+        common.warn(versioning.PROFILE_WARNING, "")
     cards_per_screen: float = run.stat_cards / run.stat_dumps if run.stat_dumps else 0.0
     share_captioned: float = run.stat_captioned / run.stat_cards if run.stat_cards else 0.0
     share_complete: float = run.stat_complete / run.stat_cards if run.stat_cards else 0.0
     drift_warning: str | None
     if drift_warning := db.check_selector_drift(con, cards_per_screen, share_captioned, share_complete):
-        run.warn(drift_warning)
+        common.warn(drift_warning)
     return {
         "new": run.new,
         "metrics": {
             "new_stories": new_stories,
             "link_sheet_failures": run.fail_reasons["sheet"],
             "link_clipboard_failures": run.fail_reasons["clipboard"],
-            "warning": "; ".join(run.warnings) or None,
+            "warning": "; ".join(common.take_warnings()) or None,
             "filtered_posts": run.filtered_posts,
             "cards_per_screen": cards_per_screen,
             "share_captioned": share_captioned,
@@ -655,20 +642,19 @@ def _scrape_feed(
 ) -> RunStats:
     config.DEBUG_DIR.mkdir(parents=True, exist_ok=True)
     capture.reset_last_url(d)
-    install.take_warnings()  # a run that failed after an update leaves its warning behind
+    common.take_warnings()  # a run that failed part way leaves its warnings behind
     navigation.open_target_feed(d)
     # Read after opening the feed, not from run_recorded()'s snapshot: opening it can install Instagram
     # (ensure_logged_in's auto-install), which re-reads the version and would leave the snapshot's
     # stale or empty.
     ig_version: str | None = device.instagram_version(d)
-    warnings: list[str] = [*install.take_warnings()]  # an update while opening the feed
     held: str | None
     followed: set[str] | None = None
     if config.FOLLOWING_REFRESH_DAYS:
         if db.needs_following_refresh(con):
             try:
                 if held := navigation.refresh_following_list(d, con):
-                    warnings.append(held)
+                    common.warn(held, "")  # refresh_following_list() logged it
             except Exception as e:  # a profile/list-navigation surprise must not sink the whole run
                 log("WARN: following-list refresh failed, continuing with the existing list:", repr(e))
             navigation.open_target_feed(d)  # back onto the feed screen the post loop expects
@@ -678,8 +664,7 @@ def _scrape_feed(
     stories_from: str = datetime.now(UTC).isoformat()
     reason: str | None
     if reason := _stop_reason(guard, clock):
-        log(f"WARN: {reason}; skipping stories")
-        warnings.append(f"skipped stories: {reason}")
+        common.warn(f"skipped stories: {reason}", f"WARN: {reason}; skipping stories")
     else:
         try:
             new_stories = stories.scrape_stories(d, con)
@@ -688,7 +673,7 @@ def _scrape_feed(
             navigation.open_target_feed(d)  # best-effort recovery back onto the screen the post loop expects
     if new_stories:
         log(f"stories: {new_stories} new")
-    run: _FeedRun = _FeedRun(ig_version, followed, warnings, config.PERMALINK_BACKFILL_PER_RUN)
+    run: _FeedRun = _FeedRun(ig_version, followed, config.PERMALINK_BACKFILL_PER_RUN)
     _walk_feed(d, con, guard, clock, run)
     return _finish_run(d, con, run, new_stories, stories_from)
 

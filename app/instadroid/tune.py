@@ -10,18 +10,14 @@ import time
 from pathlib import Path
 
 from . import adbcli, config, uidevice
-from .common import log
+from .common import data_lines, log
 
 PACKAGES_FILE: Path = Path(__file__).with_name("tune_packages.txt")
 
 
 def load_packages() -> list[str]:
     """The packages to `pm disable-user`."""
-    return [
-        line.strip()
-        for line in PACKAGES_FILE.read_text().splitlines()
-        if line.strip() and not line.startswith("#")
-    ]
+    return [line.strip() for line in data_lines(PACKAGES_FILE)]
 
 
 def tune_commands(timezone: str, packages: list[str]) -> list[str]:
@@ -59,9 +55,7 @@ def tune_device(d: uidevice.Device, *, force: bool = False) -> bool:
     """Apply tune_commands() in one shell round trip, once per process unless `force`. Best-effort: a
     failure is logged, never raised, since an untuned device still scrapes. True when it ran."""
     global _tuned
-    if _tuned and not force:
-        return False
-    if not config.TUNE_ON_CONNECT and not force:
+    if not force and (_tuned or not config.TUNE_ON_CONNECT):
         return False
     packages: list[str] = load_packages()
     commands: list[str] = tune_commands(config.DEVICE_TIMEZONE, packages)
@@ -113,9 +107,7 @@ def wait_for_boot(addr: str, timeout: float) -> bool:
         try:
             # `adb connect` again each time: before adbd listens the first connect just fails, and a
             # host:port that never handshook has no transport for the getprop to reach.
-            _: subprocess.CompletedProcess[str] = subprocess.run(
-                ["adb", "connect", addr], capture_output=True, text=True, timeout=15
-            )
+            adbcli.adb_connect(addr)
             out: subprocess.CompletedProcess[str] = adbcli.adb_call(
                 ["shell", "getprop", "sys.boot_completed"], addr, 15
             )

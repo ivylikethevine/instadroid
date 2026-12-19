@@ -8,6 +8,8 @@ from typing import Unpack
 import igprofiles
 import pytest
 from instadroid import (
+    adbcli,
+    common,
     config,
     device,
     install,
@@ -207,6 +209,18 @@ def test_ensure_logged_in_installs_instagram_when_missing(monkeypatch: pytest.Mo
         f"pm set-permission-flags {config.IG_PKG} {install.NOTIFICATION_PERMISSION} user-set user-fixed"
         in d.shell_calls
     )
+
+
+def test_an_adb_install_that_exits_non_zero_is_device_not_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "IG_APK_VERSION", "latest")  # the top-level cache below
+    _cached_apk(f"{config.IG_PKG}.apk")
+
+    def refused(args: list[str], addr: str, timeout: float) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 1, "", "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]")
+
+    monkeypatch.setattr(adbcli, "adb_call", refused)
+    with pytest.raises(device.DeviceNotReady, match=r"exit 1: Failure \[INSTALL_FAILED"):
+        install.install_instagram(_missing_ig())
 
 
 def test_installing_instagram_reactivates_the_profile(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -422,9 +436,9 @@ def test_an_update_without_a_recent_snapshot_goes_ahead_with_a_warning(
     d: FakeDevice = _outdated(monkeypatch)[0]
     navigation.ensure_logged_in(d)
     assert d.screen == "home"
-    warnings: list[str] = install.take_warnings()
+    warnings: list[str] = common.take_warnings()
     assert len(warnings) == 1 and "updating Instagram with no /data snapshot" in warnings[0]
-    assert install.take_warnings() == []
+    assert common.take_warnings() == []
 
 
 def test_latest_as_the_pinned_version_updates_to_the_newest_on_apkpure(

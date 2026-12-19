@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import IO
 
 import pytest
-from instadroid import config, control, loginbackup
+from instadroid import adbcli, config, control, loginbackup
 
 NOW: datetime = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
 PKG: str = config.IG_PKG
@@ -78,12 +78,16 @@ def _no_sleep(_seconds: float) -> None:
     pass
 
 
+def _no_connect(_addr: str, _timeout: float = 15) -> None:
+    pass
+
+
 @pytest.fixture
 def adb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeAdb:
     """A fake adb, the manual lock held, and backups under tmp_path."""
     fake: FakeAdb = FakeAdb()
     monkeypatch.setattr(loginbackup, "_adb", fake)
-    monkeypatch.setattr(loginbackup, "_connect", lambda: None)
+    monkeypatch.setattr(adbcli, "adb_connect", _no_connect)
     monkeypatch.setattr(loginbackup.time, "sleep", _no_sleep)
     monkeypatch.setattr(config, "BACKUP_DIR", str(tmp_path / "backups"))
     control.set_lock(True)
@@ -257,7 +261,7 @@ def test_adb_runs_the_cli_against_the_device_and_returns_or_writes_its_output(
     with archive.open("wb") as f:
         assert loginbackup._adb(["exec-out", "tar"], out=f) == ""
     assert archive.read_bytes() == b"out of exec-out"
-    loginbackup._connect()
+    adbcli.adb_connect(config.ADB_ADDR)
     assert adb_cli.read_text().splitlines() == [
         "-s 127.0.0.1:5555 shell id -u",
         "-s 127.0.0.1:5555 exec-out tar",

@@ -57,19 +57,19 @@ def capture_story_media(
     stories_dir: Path = config.MEDIA_DIR / "stories"
     stories_dir.mkdir(parents=True, exist_ok=True)
     path: Path = stories_dir / f"{tmp_name}{capture.media_ext()}"
-    frame: Image.Image = img.copy()
+    frame: Image.Image = img.crop((x1, y1, x2, y2))  # a copy of the story's part, painted on below
     mask: str | None
     for mask in masks:
         box: tuple[int, int, int, int] | None
         if box := common.parse_bounds(mask):
-            _paint_over(frame, box)
-    capture.save_media(frame.crop((x1, y1, x2, y2)), path)
+            _paint_over(frame, (box[0] - x1, box[1] - y1, box[2] - x1, box[3] - y1))
+    capture.save_media(frame, path)
     return path, body_top
 
 
 def _paint_over(img: Image.Image, box: tuple[int, int, int, int]) -> None:
-    """Fill a rectangle, grown by MASK_PAD, with the mean colour of its own outline, so the patch
-    takes the tone of the header gradient around it."""
+    """Fill a rectangle, grown by MASK_PAD and kept within `img`, with the mean colour of its own
+    outline, so the patch takes the tone of the header gradient around it."""
     x1: int = max(box[0] - MASK_PAD, 0)
     y1: int = max(box[1] - MASK_PAD, 0)
     x2: int = min(box[2] + MASK_PAD, img.width)
@@ -197,8 +197,8 @@ def _reach_home(d: uidevice.Device, recover: Callable[[uidevice.Device], None]) 
 
 
 def _step_back(d: uidevice.Device) -> None:
-    d.press("back")
-    device.human_pause(1, 1.5)
+    """Out of the story viewer, with a shorter pause than other screens get."""
+    navigation.step_out(d, longest=1.5)
 
 
 def _relaunch(d: uidevice.Device) -> None:
@@ -250,9 +250,9 @@ def _store_story(con: sqlite3.Connection, captured: CapturedStory) -> bool:
         body: Image.Image = img.crop((0, captured["body_top"], img.width, img.height)).convert("RGB")
     blank: bool = _is_blank_frame(body)
     phash: str = _dhash(body)
+    # A frame not stored stays behind as an orphan for the end of the run's sweep.
     if blank or _find_story_duplicate(con, username, phash):
         log(f"story for {username}: {'blank frame' if blank else 'already stored'}; discarding")
-        path.unlink(missing_ok=True)
         return False
     digest: str = common.digest(body.tobytes())
     cur: sqlite3.Cursor = con.execute(
@@ -269,8 +269,7 @@ def _store_story(con: sqlite3.Connection, captured: CapturedStory) -> bool:
         ),
     )
     con.commit()
-    if not cur.rowcount:
-        path.unlink(missing_ok=True)  # byte-identical to one already stored
+    if not cur.rowcount:  # byte-identical to one already stored
         return False
     path.rename(config.MEDIA_DIR / "stories" / f"{digest}{path.suffix}")
     log(f"new story: {username}")

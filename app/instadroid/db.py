@@ -142,6 +142,7 @@ def db_init() -> sqlite3.Connection:
     con.execute("CREATE INDEX IF NOT EXISTS posts_hash ON posts(hash)")
     con.execute("CREATE INDEX IF NOT EXISTS posts_alt_hash ON posts(alt_hash)")
     con.execute("CREATE INDEX IF NOT EXISTS posts_username_posted_at ON posts(username, posted_at)")
+    con.execute("CREATE INDEX IF NOT EXISTS posts_scraped_at ON posts(scraped_at)")  # alerts' newest post
     # The feed server's sort key (feedserver/queries.py's SORT_AT, spelled the same so SQLite matches
     # it): every feed and /browse page reads posts newest first, across accounts or within one.
     con.execute("CREATE INDEX IF NOT EXISTS posts_sort_at ON posts(COALESCE(posted_at, scraped_at), id)")
@@ -229,6 +230,19 @@ def db_init() -> sqlite3.Connection:
             old TEXT NOT NULL,
             new TEXT NOT NULL,
             PRIMARY KEY (old, new)
+        )"""
+    )
+    # The thumbnails reshare.py searches a story frame for, of each stored post's media file, read once:
+    # a media file never changes once stored. The images are NULL for one too featureless to place.
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS post_thumbnails (
+            file TEXT PRIMARY KEY,
+            coarse_width INTEGER NOT NULL,
+            coarse BLOB,
+            coarse_height INTEGER,
+            fine_width INTEGER NOT NULL,
+            fine BLOB,
+            fine_height INTEGER
         )"""
     )
     con.execute(
@@ -528,7 +542,6 @@ def rename_account(con: sqlite3.Connection, old: str, new: str) -> int:
         sqlrows.cell_str(old_row, "account_id") if old_row else None
     )
     avatar_file: str | None = (sqlrows.cell_str(new_row, "avatar_file") if new_row else None) or old_avatar
-    dropped_avatar: str | None = old_avatar if old_row and old_avatar != avatar_file else None
     con.execute(
         "INSERT INTO accounts (username, account_id, avatar_file) VALUES (?,?,?)"
         " ON CONFLICT(username) DO UPDATE SET account_id=excluded.account_id,"
@@ -541,8 +554,7 @@ def rename_account(con: sqlite3.Connection, old: str, new: str) -> int:
     con.execute("UPDATE OR IGNORE following SET username=? WHERE username=?", (new, old))
     con.execute("DELETE FROM following WHERE username=?", (old,))
     con.execute("DELETE FROM rename_candidates WHERE old IN (?, ?) OR new IN (?, ?)", (old, new, old, new))
-    con.commit()
-    retention.discard_media(dropped_avatar)
+    con.commit()  # the avatar no row names any more goes in the next orphan sweep
     return moved
 
 
@@ -658,9 +670,7 @@ def _migrate_dedupe(con: sqlite3.Connection) -> None:
         if not dup:
             return False
         row: StoredPost
-        media_to_drop: str | None
-        row, media_to_drop = merged_fields(dup, post, datetime.now(UTC))
-        retention.discard_media(media_to_drop)
+        row, _ = merged_fields(dup, post, datetime.now(UTC))  # the crop it drops goes in the orphan sweep
         if row["id"] != post["id"]:
             con.execute("DELETE FROM posts WHERE id=?", (post["id"],))
         write_merged(con, sqlrows.must_str(dup, "id"), row)
@@ -775,19 +785,13 @@ def _migrate_merge_twins(con: sqlite3.Connection) -> None:
             return False
         keeper: str = sqlrows.must_str(dup, "id")
         row: StoredPost
-        media_to_drop: str | None
-        row, media_to_drop = merged_fields(dup, twin, datetime.now(UTC))
+        row, _ = merged_fields(dup, twin, datetime.now(UTC))
         if twin["media_file"] and row["media_file"] == twin["media_file"]:
             con.execute("UPDATE OR IGNORE media SET post_id=? WHERE post_id=?", (keeper, twin["id"]))
-        slides: list[str] = [
-            sqlrows.must_str(m, 0)
-            for m in sqlrows.fetch_all(con.execute("SELECT file FROM media WHERE post_id=?", (twin["id"],)))
-        ]
         con.execute("DELETE FROM media WHERE post_id=?", (twin["id"],))
         con.execute("DELETE FROM posts WHERE id=?", (twin["id"],))
         write_merged(con, keeper, row)
-        con.commit()
-        retention.discard_media(media_to_drop, *slides)
+        con.commit()  # the crops no row names any more go in the next orphan sweep
         return True
 
     merged: int = _each_row(

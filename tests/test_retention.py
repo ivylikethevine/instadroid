@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from instadroid import config, retention
+from instadroid import config, db, retention
 from shared import sqlrows
 from shared.sqlrows import SqlValue
 
@@ -118,19 +118,38 @@ def test_prune_old_posts_also_removes_extra_carousel_media(
     assert not (media / "old_1.jpg").exists()
 
 
-def test_prune_old_posts_leaves_avatars_alone(
+def test_the_orphan_sweep_covers_avatars_and_stories_and_nothing_else(
     con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The orphan sweep globs MEDIA_DIR non-recursively; avatars/ must be structurally immune.
     media: Path = config.MEDIA_DIR
     monkeypatch.setattr(config, "RETAIN_DAYS", 0)
-    avatars: Path = media / "avatars"
-    avatars.mkdir()
-    (avatars / "someone.jpg").write_bytes(b"x")
+    folder: str
+    for folder in ("avatars", "stories", "stories/sub", "other"):
+        (media / folder).mkdir()
+    db.upsert_account(con, "someone", "avatars/someone.webp")
+    _insert_story(con, "kept", days_old=1, media_file="stories/kept.jpg")
+    files: list[str] = [
+        "avatars/someone.webp",
+        "avatars/someone.jpg",  # its old format: no row names it
+        "stories/kept.jpg",
+        "stories/tmp_someone_1.jpg",  # a capture never stored
+        "stories/notes.txt",  # not a media file
+        "stories/sub/deep.jpg",  # below the media folders
+        "other/stray.jpg",  # not a media folder
+    ]
+    name: str
+    for name in files:
+        (media / name).write_bytes(b"x")
 
     retention.prune_old_posts(con)
 
-    assert (avatars / "someone.jpg").exists()
+    assert [n for n in files if (media / n).exists()] == [
+        "avatars/someone.webp",
+        "stories/kept.jpg",
+        "stories/notes.txt",
+        "stories/sub/deep.jpg",
+        "other/stray.jpg",
+    ]
 
 
 def test_size_cap_disabled_when_media_max_mb_is_zero(

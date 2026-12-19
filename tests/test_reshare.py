@@ -2,14 +2,12 @@
 telling a bare reshare from one with something added, and deleting the bare ones at the end of a run.
 """
 
-import os
 import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
 
 import pytest
-from instadroid import capture, config, db, reshare, scrape, stories, uidevice
+from instadroid import capture, config, db, reshare, retention, scrape, stories, uidevice
 from PIL import Image, ImageDraw, ImageOps
 from shared import sqlrows
 
@@ -152,6 +150,7 @@ def test_only_a_bare_reshare_of_a_stored_post_is_deleted(
 
     left: list[sqlite3.Row] = sqlrows.fetch_all(con.execute("SELECT id FROM stories ORDER BY id"))
     assert [sqlrows.must_str(r, 0) for r in left] == ["captioned", "fileless", "lost", "own"]
+    retention.prune_old_posts(con)  # the run's orphan sweep takes the dropped story's file
     assert not (config.MEDIA_DIR / "stories" / "bare.webp").exists()
     assert (config.MEDIA_DIR / "stories" / "captioned.webp").exists()
     assert "only reshares stored post cover" in capsys.readouterr().out
@@ -166,11 +165,16 @@ def _count_decodes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         return real(post_id, img)
 
     monkeypatch.setattr(reshare, "post_image", counting)
-    monkeypatch.setattr(reshare, "_thumbnails", {})
     return decoded
 
 
-def test_a_later_pass_decodes_only_a_changed_file(
+def _thumbnail_files(con: sqlite3.Connection) -> list[str]:
+    return [
+        sqlrows.must_str(r, 0) for r in sqlrows.fetch_all(con.execute("SELECT file FROM post_thumbnails"))
+    ]
+
+
+def test_each_file_is_decoded_once_and_its_thumbnails_kept(
     con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     decoded: list[str] = _count_decodes(monkeypatch)
@@ -179,43 +183,41 @@ def test_a_later_pass_decodes_only_a_changed_file(
     con.execute("INSERT INTO media (post_id, idx, file) VALUES ('other', 1, 'p.webp')")
     _store_story(con, "bare", _story())
     assert reshare.drop_reshared_stories(con, "") == 1
-    assert sorted(decoded) == ["flat", "other", "p"]  # nothing cached yet
+    assert sorted(decoded) == ["flat", "p"]  # p.webp once, though two rows name it
+    assert sorted(_thumbnail_files(con)) == ["flat.webp", "p.webp"]
 
     decoded.clear()
+    (config.MEDIA_DIR / "p.webp").unlink()  # the stored thumbnails still serve
     posts: list[reshare.PostImage] = reshare._post_images(con)
-    assert decoded == []  # a featureless verdict is remembered too
+    assert decoded == []  # a featureless verdict is kept too
     assert sorted(post.post_id for post in posts) == ["other", "p"]  # each row keeps its own post
 
-    path: Path = config.MEDIA_DIR / "p.webp"
-    os.utime(path, (1_800_000_000, 1_800_000_000))
-    assert len(reshare._post_images(con)) == 2
-    assert sorted(decoded) == ["other", "p"]  # both rows of the changed file, not the flat one
 
-
-def test_a_file_gone_from_disk_leaves_the_cache(
-    con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _ = _count_decodes(monkeypatch)
-    _store_post(con, "p", _POST)
-    assert [post.post_id for post in reshare._post_images(con)] == ["p"]
-    assert "p.webp" in reshare._thumbnails
-    (config.MEDIA_DIR / "p.webp").unlink()
-    assert reshare._post_images(con) == []
-    assert reshare._thumbnails == {}
-
-
-def test_the_cache_stops_growing_at_its_cap_and_the_rest_still_gets_searched(
+def test_thumbnails_of_other_sizes_are_read_again(
     con: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     decoded: list[str] = _count_decodes(monkeypatch)
-    monkeypatch.setattr(reshare, "THUMBNAIL_CACHE_MAX", 1)
-    _store_post(con, "a", _POST)
-    _store_post(con, "b", _OTHER)
-    assert sorted(post.post_id for post in reshare._post_images(con)) == ["a", "b"]
-    assert len(reshare._thumbnails) == 1
+    _store_post(con, "p", _POST)
+    assert len(reshare._post_images(con)) == 1
+    monkeypatch.setattr(reshare, "FINE_WIDTH", reshare.FINE_WIDTH + 8)
     decoded.clear()
-    assert len(reshare._post_images(con)) == 2
-    assert len(decoded) == 1
+    assert len(reshare._post_images(con)) == 1
+    assert decoded == ["p"]
+
+
+def test_a_file_no_row_names_leaves_the_thumbnails(con: sqlite3.Connection) -> None:
+    _store_post(con, "p", _POST)
+    assert [post.post_id for post in reshare._post_images(con)] == ["p"]
+    con.execute("DELETE FROM posts WHERE id = 'p'")
+    assert reshare._post_images(con) == []
+    assert _thumbnail_files(con) == []
+
+
+def test_a_file_gone_before_it_was_read_is_left_out(con: sqlite3.Connection) -> None:
+    _store_post(con, "p", _POST)
+    (config.MEDIA_DIR / "p.webp").unlink()
+    assert reshare._post_images(con) == []
+    assert _thumbnail_files(con) == []
 
 
 def test_stories_from_before_the_run_are_left_alone(con: sqlite3.Connection) -> None:

@@ -9,6 +9,7 @@ from instadroid import (
     config,
     db,
     parsing,
+    retention,
     stories,
 )
 from PIL import Image, ImageDraw, ImageFile, ImageOps
@@ -24,6 +25,12 @@ def test_fetch_permalink_copies_and_canonicalises_the_link() -> None:
     d: FakeDevice = feed_device(start="following")
     assert capture.fetch_permalink(d, top_card_id(d)) == ("https://www.instagram.com/reel/TOP123/", None)
     assert d.screen == "following"
+
+
+def test_fetch_permalink_closes_a_sheet_left_open_first() -> None:
+    d: FakeDevice = feed_device(start="share_other")  # another card's sheet, still open
+    assert capture.fetch_permalink(d, top_card_id(d)) == ("https://www.instagram.com/reel/TOP123/", None)
+    assert d.presses[0] == "back"
 
 
 def test_fetch_permalink_reports_a_sheet_that_never_opens(fast_offline: Path) -> None:
@@ -185,6 +192,7 @@ def test_a_recaptured_story_is_not_stored_twice() -> None:
     d.screenshot = lambda: _story_frame(1)
     assert stories.scrape_stories(d, con) == 1
     assert sqlrows.scalar(con.execute("SELECT COUNT(*) FROM stories")) == 2
+    retention.prune_old_posts(con)  # the run's orphan sweep
     assert len(list((config.MEDIA_DIR / "stories").iterdir())) == 2  # discarded crops removed
 
 
@@ -219,13 +227,17 @@ def test_each_media_format_writes_its_own_encoding_and_extension(
 
 
 def test_recapturing_an_avatar_in_a_new_format_drops_the_old_file() -> None:
+    con: sqlite3.Connection = db.db_init()
     avatars: Path = config.MEDIA_DIR / "avatars"
     avatars.mkdir(parents=True)
     (avatars / "old_user.jpg").write_bytes(b"old jpeg")  # captured before switching MEDIA_FORMAT
     d: FakeDevice = feed_device(start="older")
     header: str | None = parsing.parse_hierarchy(d.screens["older"])[0]["header_bounds"]
     assert header is not None
-    assert capture.capture_avatar(d, header, "old_user") == "avatars/old_user.webp"
+    avatar: str | None = capture.capture_avatar(d, header, "old_user")
+    assert avatar == "avatars/old_user.webp"
+    db.upsert_account(con, "old_user", avatar)
+    retention.prune_old_posts(con)  # the run's orphan sweep: no row names the old format's file
     assert sorted(f.name for f in avatars.iterdir()) == ["old_user.webp"]
 
 

@@ -11,25 +11,19 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import config
-from .common import log
-
-_NAME: str = "posts-%Y%m%dT%H%M%SZ.sqlite"
+from .common import STAMP_FORMAT, files_in, log, utc_stamp, write_then_rename
 
 
 def _taken_at(path: Path) -> datetime | None:
     try:
-        return datetime.strptime(path.name, _NAME).replace(tzinfo=UTC)
+        return datetime.strptime(path.name, f"posts-{STAMP_FORMAT}.sqlite").replace(tzinfo=UTC)
     except ValueError:
         return None
 
 
 def backups() -> list[Path]:
-    """Existing backups in BACKUP_DIR, oldest first (_NAME is fixed-width UTC, so by name)."""
-    directory: Path = Path(config.BACKUP_DIR)
-    found: list[Path] = (
-        [p for p in directory.glob("posts-*.sqlite") if _taken_at(p)] if directory.is_dir() else []
-    )
-    return sorted(found, key=lambda p: p.name)
+    """Existing backups in BACKUP_DIR, oldest first (the names are fixed-width UTC times)."""
+    return [p for p in files_in(Path(config.BACKUP_DIR), "posts-*.sqlite") if _taken_at(p)]
 
 
 def backup_database(con: sqlite3.Connection, force: bool = False, now: datetime | None = None) -> Path | None:
@@ -46,12 +40,14 @@ def backup_database(con: sqlite3.Connection, force: bool = False, now: datetime 
             return None
     directory: Path = Path(config.BACKUP_DIR)
     directory.mkdir(parents=True, exist_ok=True)
-    dest: Path = directory / now.strftime(_NAME)
-    partial: Path = dest.with_name(dest.name + ".part")  # never leave a half-written file under the real name
-    out: sqlite3.Connection
-    with closing(sqlite3.connect(partial)) as out:
-        con.backup(out)
-    partial.replace(dest)
+    dest: Path = directory / f"posts-{utc_stamp(now)}.sqlite"
+
+    def copy(partial: Path) -> None:
+        out: sqlite3.Connection
+        with closing(sqlite3.connect(partial)) as out:
+            con.backup(out)
+
+    write_then_rename(dest, copy)
     old: Path
     for old in backups()[: -config.BACKUP_KEEP] if config.BACKUP_KEEP > 0 else []:
         old.unlink(missing_ok=True)

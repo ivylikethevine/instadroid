@@ -11,6 +11,7 @@ import pytest
 from instadroid import (
     config,
     parsing,
+    retention,
     stories,
 )
 from PIL import Image, ImageDraw, ImageFile, ImageOps, ImageStat
@@ -95,7 +96,7 @@ def test_scrape_stories_stops_early_when_home_cannot_be_recovered(
 
 def test_a_byte_identical_recapture_is_dropped_by_the_stories_table(con: sqlite3.Connection) -> None:
     # The perceptual check only looks a day back; an older row with the same content digest still
-    # blocks the insert, and the fresh crop is removed rather than left orphaned.
+    # blocks the insert, and the fresh crop goes in the run's orphan sweep.
     assert stories.scrape_stories(_home_device(), con) == 1
     stale: str = (datetime.now(UTC) - timedelta(days=2)).isoformat()
     con.execute("UPDATE stories SET scraped_at=?", (stale,))
@@ -104,6 +105,7 @@ def test_a_byte_identical_recapture_is_dropped_by_the_stories_table(con: sqlite3
     assert stories.scrape_stories(_home_device(), con) == 0
 
     assert sqlrows.scalar(con.execute("SELECT COUNT(*) FROM stories")) == 1
+    retention.prune_old_posts(con)
     assert len(list((config.MEDIA_DIR / "stories").iterdir())) == 1
 
 

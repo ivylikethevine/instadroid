@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import tarfile
 import time
-from datetime import UTC, datetime
+from datetime import datetime
 from io import BufferedReader, BufferedWriter
 from pathlib import Path
 from typing import IO
@@ -25,11 +25,10 @@ from typing import IO
 from igprofiles import version_key
 from shared.jsonvalues import JSON, loads
 
-from . import config, control
-from .common import log
+from . import adbcli, config, control
+from .common import files_in, log, utc_stamp, write_then_rename
 from .device import parse_version_name
 
-_NAME: str = "login-%Y%m%dT%H%M%SZ.tar.gz"
 DATA_DIR: str = "/data/data"
 # Rebuilt by Android or the APK: caches, and `lib`, a link into the APK's install path.
 EXCLUDE: tuple[str, ...] = ("cache", "code_cache", "lib")
@@ -45,21 +44,23 @@ class LoginBackupError(RuntimeError):
 def _adb(args: list[str], *, out: IO[bytes] | None = None, timeout: float = ADB_TIMEOUT) -> str:
     """`adb -s ADB_ADDR <args>`: its stdout as text, or written to `out` as bytes. LoginBackupError when
     adb can't run, hangs or exits non-zero."""
+    code: int
+    stderr: str
+    stdout: str = ""
     try:
-        done: subprocess.CompletedProcess[bytes] = subprocess.run(
-            ["adb", "-s", config.ADB_ADDR, *args],
-            stdout=out if out is not None else subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            check=False,
-        )
+        if out is not None:
+            done_bytes: subprocess.CompletedProcess[bytes] = adbcli.adb_to_file(
+                args, config.ADB_ADDR, timeout, out
+            )
+            code, stderr = done_bytes.returncode, done_bytes.stderr.decode(errors="replace")
+        else:
+            done: subprocess.CompletedProcess[str] = adbcli.adb_call(args, config.ADB_ADDR, timeout)
+            code, stderr, stdout = done.returncode, done.stderr, done.stdout
     except (OSError, subprocess.TimeoutExpired) as e:
         raise LoginBackupError(f"adb {' '.join(args)}: {e}") from None
-    if done.returncode != 0:
-        raise LoginBackupError(
-            f"adb {' '.join(args)} exited {done.returncode}: {done.stderr.decode(errors='replace').strip()}"
-        )
-    return "" if out is not None else done.stdout.decode(errors="replace")
+    if code != 0:
+        raise LoginBackupError(f"adb {' '.join(args)} exited {code}: {stderr.strip()}")
+    return stdout
 
 
 def _shell(command: str, timeout: float = ADB_TIMEOUT) -> str:
@@ -67,24 +68,22 @@ def _shell(command: str, timeout: float = ADB_TIMEOUT) -> str:
     return _adb(["shell", command], timeout=timeout).strip()
 
 
-def _connect() -> None:
-    """`adb connect ADB_ADDR`, whatever it answers: the shell command after it tells."""
-    _: subprocess.CompletedProcess[bytes] = subprocess.run(
-        ["adb", "connect", config.ADB_ADDR], capture_output=True, timeout=15, check=False
-    )
+# How long `adb root` gets to bring adbd back as root: tries, and seconds between them.
+_ROOT_TRIES: int = 10
+_ROOT_PAUSE: float = 3.0
 
 
-def _as_root(attempts: int = 10, pause: float = 3.0) -> None:
+def _as_root() -> None:
     """adbd as root, which a fresh container's adbd isn't until asked. `adb root` restarts adbd, which
     drops the TCP transport, so it is connected again until the shell answers as root."""
     _adb(["root"])
     uid: str = ""
     attempt: int
-    for attempt in range(attempts):
+    for attempt in range(_ROOT_TRIES):
         if attempt:
-            time.sleep(pause)
+            time.sleep(_ROOT_PAUSE)
         try:
-            _connect()
+            adbcli.adb_connect(config.ADB_ADDR)
             uid = _shell("id -u")
         except OSError, subprocess.TimeoutExpired, LoginBackupError:
             continue
@@ -117,8 +116,7 @@ def _prepare() -> str:
 
 def backups() -> list[Path]:
     """Login backups in BACKUP_DIR, oldest first (the names are fixed-width UTC times)."""
-    directory: Path = Path(config.BACKUP_DIR)
-    return sorted(directory.glob("login-*.tar.gz")) if directory.is_dir() else []
+    return files_in(Path(config.BACKUP_DIR), "login-*.tar.gz")
 
 
 def _metadata(archive: Path) -> Path:
@@ -131,13 +129,10 @@ def backup_login(now: datetime | None = None) -> Path:
     version: str = _prepare()
     directory: Path = Path(config.BACKUP_DIR)
     directory.mkdir(parents=True, exist_ok=True)
-    dest: Path = directory / (now or datetime.now(UTC)).strftime(_NAME)
-    partial: Path = dest.with_name(dest.name + ".part")
+    dest: Path = directory / f"login-{utc_stamp(now)}.tar.gz"
     excludes: str = " ".join(f"--exclude={config.IG_PKG}/{name}" for name in EXCLUDE)
     raw: Path = dest.with_name(dest.name + ".tar.part")
     out: BufferedWriter
-    src: BufferedReader
-    gz: gzip.GzipFile
     try:
         with raw.open("wb") as out:
             raw.chmod(0o600)
@@ -147,12 +142,17 @@ def backup_login(now: datetime | None = None) -> Path:
                 timeout=COPY_TIMEOUT,
             )
         _check_archive(raw)
-        with raw.open("rb") as src, gzip.GzipFile(partial, "wb") as gz:
-            partial.chmod(0o600)
-            shutil.copyfileobj(src, gz)
+
+        def compress(partial: Path) -> None:
+            src: BufferedReader
+            gz: gzip.GzipFile
+            with raw.open("rb") as src, gzip.GzipFile(partial, "wb") as gz:
+                partial.chmod(0o600)
+                shutil.copyfileobj(src, gz)
+
+        write_then_rename(dest, compress)
     finally:
         raw.unlink(missing_ok=True)
-    partial.replace(dest)
     meta: dict[str, str] = {
         "instagram": version,
         "android_release": _shell("getprop ro.build.version.release"),
@@ -200,7 +200,7 @@ def restore_login(archive: Path | None = None, now: datetime | None = None) -> s
             f"{source.name} is from Instagram {taken_with}, newer than the installed {version}: install"
             f" {taken_with} or newer first (scraper.py install {taken_with})"
         )
-    stamp: str = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+    stamp: str = utc_stamp(now)
     raw: Path = source.with_name(f"restore-{stamp}.tar.part")
     pushed: str = f"{DEVICE_TMP}/instadroid-login-{stamp}.tar"
     aside: str = f"{DEVICE_TMP}/instadroid-login-before-{stamp}"

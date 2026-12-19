@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import NoReturn, TypedDict, Unpack
 
 import pytest
-from instadroid import config, db, parsing
+from instadroid import config, db, parsing, retention
 from shared import sqlrows
 from shared.sqlrows import SqlValue
 
@@ -596,6 +596,7 @@ def test_migration_merges_a_dateless_twin_into_its_permalink_row(con: sqlite3.Co
     kept: sqlite3.Row = fetch_row(con.execute("SELECT * FROM posts WHERE id='ABC'"))
     assert (kept["media_file"], kept["hash"], kept["alt_hash"]) == ("ABC.webp", "twin", "k1")
     assert kept["updated_at"] > kept["scraped_at"]  # the feed's ETag moves: an entry went away
+    retention.prune_old_posts(con)  # the next run's orphan sweep takes the twin's crops
     assert sorted(p.name for p in config.MEDIA_DIR.iterdir()) == ["ABC.webp"]
     assert sqlrows.scalar(con.execute("SELECT COUNT(*) FROM media")) == 0
 

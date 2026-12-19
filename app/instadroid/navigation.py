@@ -7,7 +7,7 @@ from typing import NoReturn
 
 import igprofiles
 
-from . import config, db, device, diagnostics, install, parsing, uidevice
+from . import common, config, db, device, diagnostics, install, parsing, uidevice
 from .common import log
 from .device import DeviceNotReady
 from .versioning import SELECTORS, versioned
@@ -21,10 +21,10 @@ def _prepare_app(d: uidevice.Device) -> None:
     close_sheets(d)
 
 
-def _step_out(d: uidevice.Device) -> None:
-    """Back out of a screen that isn't the one being looked for, before another try."""
+def step_out(d: uidevice.Device, longest: float = 2) -> None:
+    """Back out of a screen, and pause a second up to `longest` before the next look."""
     d.press("back")
-    device.human_pause(1, 2)
+    device.human_pause(1, longest)
 
 
 def _navigate(d: uidevice.Device, attempt: Callable[[int], bool], failure: str, dump_name: str) -> bool:
@@ -89,7 +89,7 @@ def _update_instagram(d: uidevice.Device, title: str) -> None:
     snapshot: str | None
     if snapshot := install.snapshot_problem():
         # Not a refusal: the installed build won't run at all, and a snapshot needs redroid stopped.
-        install.warn(f"updating Instagram with {snapshot}; take one with scripts/snapshot-android-data.sh")
+        common.warn(f"updating Instagram with {snapshot}; take one with scripts/snapshot-android-data.sh")
     installed: str | None = install.install_instagram(d, target, downgrade=True)
     _launch_to_foreground(
         d, f"{config.IG_PKG} {installed} did not come to the foreground after the update", "updated"
@@ -303,7 +303,7 @@ def open_following_feed(d: uidevice.Device) -> bool:
             device.human_pause(2, 3)
             return False
         if not (switcher or sw.exists(timeout=3)):
-            _step_out(d)  # some other screen
+            step_out(d)  # some other screen
             return False
         try:
             f: uidevice.Selector = d(text=SELECTORS["following_text"])
@@ -350,7 +350,7 @@ def open_home_feed(d: uidevice.Device) -> bool:
         if on_home_feed(d):
             return True
         if not tab.exists(timeout=3):
-            _step_out(d)  # some other screen
+            step_out(d)  # some other screen
             return False
         try:
             tab.click()
@@ -419,7 +419,7 @@ def open_own_following_list(d: uidevice.Device) -> bool:
             device.human_pause(2, 3)
             return False
         if not tab.exists(timeout=3):
-            _step_out(d)  # some other screen (e.g. left inside the list from a prior attempt)
+            step_out(d)  # some other screen (e.g. left inside the list from a prior attempt)
             return False
         try:
             tab.click()
