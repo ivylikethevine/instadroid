@@ -620,7 +620,15 @@ def _finish_run(
     share_captioned: float = run.stat_captioned / run.stat_cards if run.stat_cards else 0.0
     share_complete: float = run.stat_complete / run.stat_cards if run.stat_cards else 0.0
     drift_warning: str | None
-    if drift_warning := db.check_selector_drift(con, cards_per_screen, share_captioned, share_complete):
+    if drift_warning := db.check_selector_drift(
+        con,
+        cards_per_screen,
+        share_captioned,
+        share_complete,
+        baseline_runs=config.SELECTOR_DRIFT_BASELINE_RUNS,
+        min_runs=config.SELECTOR_DRIFT_MIN_RUNS,
+        threshold=config.SELECTOR_DRIFT_THRESHOLD,
+    ):
         common.warn(drift_warning)
     return {
         "new": run.new,

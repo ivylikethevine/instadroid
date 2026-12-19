@@ -72,7 +72,8 @@ jobs themselves:
    the commit the run started for; that commit is on `main` (compared with `main` through the API);
    and `ci.yml` concluded successfully on that exact commit from a push, the weekly schedule or a
    dispatch. A draft pull request's run skips every job and still reports success, so pull request
-   runs don't count. If CI is still running, the gate waits for it, up to 20 minutes.
+   runs don't count. If CI is still running, the gate waits for it, up to 20 minutes. The checks are
+   `.github/scripts/release_gate.sh`, which runs from a clone too, for a tag already pushed.
 2. **`build`** builds the app image with no build cache, so a stale `apt-get upgrade` layer can't
    ship, and pushes it to GHCR **by digest only**, with no tag. BuildKit stores an SBOM and full
    (`mode=max`) build provenance in the pushed index. The standard `org.opencontainers.image.*`
@@ -100,8 +101,9 @@ jobs themselves:
    GitHub's generated list of merged pull requests stand in, and a failure working either out is a
    warning, never a stopped release. Below that: any scan findings, the image digest and tags, the
    pull command, how to run the deploy bundle, and the commands to verify the provenance and the
-   SBOM. A re-run edits the release an earlier attempt created; one already published gets only its
-   notes edited.
+   SBOM; `.github/scripts/release_page.sh` writes the page, and its header says how to preview one. A
+   re-run edits the release an earlier attempt created; one already published gets only its notes
+   edited.
 
 [CONTRIBUTING.md](CONTRIBUTING.md#what-ci-runs) covers the network egress limits on these jobs.
 

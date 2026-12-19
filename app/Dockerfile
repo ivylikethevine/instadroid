@@ -1,28 +1,10 @@
 # Pinned by digest (tool-versions.yml reports when the tag moves); the tag says which image it is.
 FROM python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-# Debian's security fixes land before the python image is rebuilt with them (Trivy flagged sqlite, pcre2,
-# gzip and perl-base), and the scraper and feed server both use the system libsqlite3.
-# A new APT_REFRESH value (CI passes the date) misses the layer cache so the upgrade runs again.
-ARG APT_REFRESH=
-RUN apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
-    && rm -rf /var/lib/apt/lists/*
-# STORY_OCR (compose passes .env's) adds tesseract, which reads story text (instadroid/ocr.py); without
-# it the image carries no apt package of its own. Pinned to the base image's Debian (trixie) build; it
-# brings the English model.
-ARG STORY_OCR=0
-RUN case "$STORY_OCR" in \
-      1 | [Tt]rue | TRUE | [Yy]es | YES | [Oo]n | ON) \
-        apt-get update \
-        && apt-get install -y --no-install-recommends tesseract-ocr=5.5.0-1+b1 \
-        && rm -rf /var/lib/apt/lists/* \
-        && tesseract --version ;; \
-    esac
 # apkeep fetches the Instagram APK from APKPure when the device doesn't have it installed (see
 # instadroid/install.py) — pinned to a specific release + checksum rather than trusting whatever
 # "latest" resolves to at build time. ADD verifies the checksum itself, so no curl in the image.
-# .github/workflows/new-builds.yml reads its apkeep URL and checksum from this ADD.
+# .github/scripts/install_apkeep.sh (new-builds.yml) reads its apkeep URL and checksum from this ADD.
 ADD --checksum=sha256:badd7ad9fa7d2f32abe01eaf33b7ff086361a95bbc000a33bf44b630d4bf2140 --chmod=0755 \
     https://github.com/EFForg/apkeep/releases/download/1.1.0/apkeep-x86_64-unknown-linux-gnu \
     /usr/local/bin/apkeep
@@ -37,6 +19,22 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.txt \
     && ln -s "$(python -c 'import adbutils; print(adbutils.adb_path())')" /usr/local/bin/adb \
     && adb version \
     && python -m pip uninstall --yes pip
+# Debian's security fixes land before the python image is rebuilt with them (Trivy flagged sqlite, pcre2,
+# gzip and perl-base), and the scraper and feed server both use the system libsqlite3. A new APT_REFRESH
+# value (CI passes the date) misses the layer cache so the upgrade runs again; it sits after the pip
+# install, so that daily miss rebuilds only this layer and the source copies below.
+# STORY_OCR (compose passes .env's) adds tesseract, which reads story text (instadroid/ocr.py); without
+# it the image carries no apt package of its own. Pinned to the base image's Debian (trixie) build; it
+# brings the English model.
+ARG APT_REFRESH=
+ARG STORY_OCR=0
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && case "$STORY_OCR" in \
+      1 | [Tt]rue | TRUE | [Yy]es | YES | [Oo]n | ON) \
+        apt-get install -y --no-install-recommends tesseract-ocr=5.5.0-1+b1 && tesseract --version ;; \
+    esac \
+    && rm -rf /var/lib/apt/lists/*
 COPY scraper.py ./
 COPY --chmod=0755 entrypoint.sh ./
 COPY shared ./shared
@@ -53,7 +51,3 @@ USER 1000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD ["python", "-c", "import os, urllib.request as u; u.urlopen('http://localhost:' + os.environ.get('FEED_PORT', '8000') + '/health', timeout=3)"]
 CMD ["./entrypoint.sh"]
-
-LABEL org.opencontainers.image.source=https://github.com/ivylikethevine/instadroid
-LABEL org.opencontainers.image.description="python slim based installation of instadroid, an instagram to rss converter using an android emulator"
-LABEL org.opencontainers.image.licenses=MIT

@@ -44,95 +44,25 @@ jobs:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      # A hyphen makes a prerelease (v1.0.0-rc1): a GitHub prerelease, never the latest release, and no
-      # `latest` or vX.Y image tag (see publish). Build metadata (`+...`) isn't accepted in a tag.
-      - name: Tag is vX.Y.Z or vX.Y.Z-<prerelease>
-        id: tag
-        if: github.event_name == 'push'
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::$TAG isn't vX.Y.Z or vX.Y.Z-<prerelease>"
-            exit 1
-          fi
-          case "$TAG" in
-            *-*) echo "prerelease=true" ;;
-            *) echo "prerelease=false" ;;
-          esac >>"$GITHUB_OUTPUT"
-      # allowed_signers from the tagged commit, which the next steps require to be on main: a key reaches
-      # it only through a reviewed merge.
-      - if: github.event_name == 'push'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # allowed_signers from the tagged commit, which the gate requires to be on main: a key reaches it
+      # only through a reviewed merge.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/allowed_signers
+          sparse-checkout: |
+            .github/allowed_signers
+            .github/scripts/release_gate.sh
           sparse-checkout-cone-mode: false
-      - name: Tag is signed by an allowed key
-        if: github.event_name == 'push'
-        env:
-          TAG: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          # checkout recreates the tag as a lightweight ref to the commit, which drops the signed tag
-          # object, so fetch the real one (a public repository: no credentials needed)
-          git fetch --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG"
-          if [ "$(git cat-file -t "refs/tags/$TAG")" != tag ]; then
-            echo "::error::$TAG is a lightweight tag; release tags are signed annotated tags (git tag -s)"
-            exit 1
-          fi
-          if [ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$SHA" ]; then
-            echo "::error::$TAG no longer points at $SHA; it moved after this run started"
-            exit 1
-          fi
-          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=.github/allowed_signers tag -v "$TAG" || {
-            echo "::error::$TAG isn't signed by a key in .github/allowed_signers"
-            exit 1
-          }
-      - name: Tagged commit is on main
-        if: github.event_name == 'push'
+      # A hyphen in the tag makes a prerelease (v1.0.0-rc1): a GitHub prerelease, never the latest
+      # release, and no `latest` or vX.Y image tag (see publish).
+      - name: Signed tag on main, green CI
+        id: tag
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
-        run: |
-          # "identical": main's tip; "ahead": main has moved past it. Anything else isn't on main.
-          status=$(gh api "repos/$REPO/compare/$SHA...main" --jq .status)
-          case "$status" in
-            identical | ahead) echo "$SHA is on main" ;;
-            *)
-              echo "::error::$SHA isn't on main (compare status: $status); tag a commit from main"
-              exit 1
-              ;;
-          esac
-      - name: ci.yml passed on the commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-        run: |
-          # Only runs that ran every job count: a push to main, the weekly schedule, or a dispatch. A draft
-          # pull request's run skips every job and still concludes success. A tag pushed right after a
-          # merge waits for that push's run, up to 20 minutes. To rehearse a commit that only has pull
-          # request runs, dispatch ci.yml on its branch first.
-          runs="repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=100"
-          full='.workflow_runs[] | select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch")'
-          # one listing per round: "<green> <pending>", counted over the full runs
-          counts="[$full] | [map(select(.conclusion == \"success\")), map(select(.status != \"completed\"))] | map(length) | @tsv"
-          for _ in $(seq 1 40); do
-            listed=$(gh api "$runs" --jq "$counts")
-            read -r green pending <<<"$listed"
-            if [ "$green" -gt 0 ]; then
-              echo "ci.yml passed on $SHA"
-              exit 0
-            fi
-            [ "$pending" -gt 0 ] || break
-            echo "ci.yml is still running on $SHA; waiting"
-            sleep 30
-          done
-          echo "::error::no successful full ci.yml run on $SHA; re-run this workflow once CI is green"
-          exit 1
+          TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: .github/scripts/release_gate.sh "$REPO" "$SHA" "$TAG" >>"$GITHUB_OUTPUT"
 
   build:
     name: build and push by digest (buildx)
@@ -220,6 +150,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          sparse-checkout: |
+            .trivyignore
+            .github/scripts/trivy_scan.sh
+            .github/scripts/lib.sh
+            .config/mise/
+            .github/actions/apt/
+            .github/actions/setup-tools/
+            .github/actions/advisory-note/
+          sparse-checkout-cone-mode: false
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
@@ -268,7 +207,6 @@ jobs:
       id-token: write # the OIDC identity Sigstore signs the attestations with
       attestations: write # record the attestations in the repository
     outputs:
-      digest: ${{ steps.final-digest.outputs.digest }}
       tags: ${{ steps.meta.outputs.tags }}
     steps:
       # Block, not audit: this job holds the package-write and signing tokens, so it may reach only what its
@@ -305,6 +243,8 @@ jobs:
           tags: |
             type=semver,pattern={{version}},prefix=v
             type=semver,pattern={{major}}.{{minor}},prefix=v
+      # From one source, imagetools copies the index as it is, so every tag names build's digest, the one
+      # scanned and attested below.
       - name: Tag built digest with release tags
         env:
           IMAGE: ${{ needs.build.outputs.image }}
@@ -316,19 +256,10 @@ jobs:
             [ -n "$tag" ] && tag_args+=(-t "$tag")
           done <<< "$TAGS"
           docker buildx imagetools create "${tag_args[@]}" "$IMAGE@$DIGEST"
-      - name: Resolve final manifest digest
-        id: final-digest
-        env:
-          # First line of $TAGS is a stable, always-present reference to inspect.
-          TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          ref=$(head -n1 <<< "$TAGS")
-          digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest.Digest}}' | tr -d '"')
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ needs.build.outputs.image }}
-          subject-digest: ${{ steps.final-digest.outputs.digest }}
+          subject-digest: ${{ needs.build.outputs.digest }}
           push-to-registry: true
       # The SBOM build stored in the index, read back as SPDX JSON rather than regenerated, so the signed
       # document is the one the image already carries. The image is single-platform, so .SBOM isn't
@@ -337,7 +268,7 @@ jobs:
         id: sbom
         env:
           IMAGE: ${{ needs.build.outputs.image }}
-          DIGEST: ${{ steps.final-digest.outputs.digest }}
+          DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           out="$RUNNER_TEMP/sbom.spdx.json"
           docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{ json .SBOM.SPDX }}' >"$out"
@@ -354,7 +285,7 @@ jobs:
           NODE_OPTIONS: "--max-http-header-size=32768"
         with:
           subject-name: ${{ needs.build.outputs.image }}
-          subject-digest: ${{ steps.final-digest.outputs.digest }}
+          subject-digest: ${{ needs.build.outputs.digest }}
           sbom-path: ${{ steps.sbom.outputs.path }}
           push-to-registry: true
 
@@ -393,13 +324,13 @@ jobs:
         id: bundle
         env:
           IMAGE: ${{ needs.build.outputs.image }}
-          DIGEST: ${{ needs.publish.outputs.digest }}
+          DIGEST: ${{ needs.build.outputs.digest }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
-            .github/scripts/release_bundle.sh "$IMAGE@$DIGEST" "$TAG" "$RUNNER_TEMP/bundle" >"$RUNNER_TEMP/bundle-path"
-          echo "path=$(cat "$RUNNER_TEMP/bundle-path")" >>"$GITHUB_OUTPUT"
+          path="$(SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+            .github/scripts/release_bundle.sh "$IMAGE@$DIGEST" "$TAG" "$RUNNER_TEMP/bundle")"
+          echo "path=$path" >>"$GITHUB_OUTPUT"
       # "What changed" is each merged pull request's `## Release note` section (the pull request template's;
       # optional, release-note.yml only warns without one), skipping `none` and pull requests with no section.
       # The pull requests are the ones GitHub's generate-notes endpoint lists between the previous
@@ -433,7 +364,7 @@ jobs:
       - name: Write the release notes
         env:
           IMAGE: ${{ needs.build.outputs.image }}
-          DIGEST: ${{ needs.publish.outputs.digest }}
+          DIGEST: ${{ needs.build.outputs.digest }}
           TAGS: ${{ needs.publish.outputs.tags }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
@@ -443,60 +374,7 @@ jobs:
         run: |
           set -euo pipefail
           [ "$CHANGES" = success ] || echo "::warning title=release notes::couldn't work out what changed; the release ships without all of that list"
-          {
-            if [ -s "$RUNNER_TEMP/changed.md" ]; then
-              cat "$RUNNER_TEMP/changed.md"
-              [ -z "$PREV" ] || printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$REPO" "$PREV" "$TAG"
-            elif [ -s "$RUNNER_TEMP/generated.md" ]; then
-              printf 'The merged pull requests:\n\n'
-              cat "$RUNNER_TEMP/generated.md"
-            else
-              echo "The list of what changed couldn't be generated for this release."
-            fi
-            if [ "$FOUND" != 0 ]; then
-              printf '\n## Known vulnerabilities\n\nThe scan found fixable HIGH or CRITICAL vulnerabilities in this image: see the [Security tab](https://github.com/%s/security/code-scanning?query=tool%%3ATrivy), category release-image.\n' "$REPO"
-            fi
-            printf '\n## Images\n\n| Image | Tag | Digest |\n|---|---|---|\n'
-            while IFS= read -r tag; do
-              [ -n "$tag" ] || continue
-              echo "| \`$IMAGE\` | \`${tag#*:}\` | \`$DIGEST\` |"
-            done <<<"$TAGS"
-            first_tag="$(head -n1 <<<"$TAGS")"
-            cat <<EOF
-
-          ### Pull
-
-          \`\`\`bash
-          docker pull $IMAGE@$DIGEST
-          # or by tag: docker pull $first_tag
-          \`\`\`
-
-          ### Run it without a clone
-
-          \`instadroid-$TAG.tar.gz\` below holds \`docker-compose.yml\` with this image pinned by
-          digest, \`.env.example\` and the host scripts. No checkout or image build needed:
-
-          \`\`\`bash
-          tar -xzf instadroid-$TAG.tar.gz && cd instadroid-$TAG
-          cp .env.example .env    # fill in IG_USERNAME / IG_PASSWORD
-          scripts/preflight.sh    # checks the host before redroid's first start
-          docker compose pull && docker compose up -d
-          \`\`\`
-
-          ### Verify provenance
-
-          \`\`\`bash
-          gh attestation verify oci://$IMAGE@$DIGEST --repo $REPO
-          \`\`\`
-
-          ### Verify the SBOM
-
-          \`\`\`bash
-          gh attestation verify oci://$IMAGE@$DIGEST --repo $REPO \\
-            --predicate-type https://spdx.dev/Document/v2.3
-          \`\`\`
-          EOF
-          } >"$RUNNER_TEMP/release-notes.md"
+          .github/scripts/release_page.sh "$RUNNER_TEMP" >"$RUNNER_TEMP/release-notes.md"
           cat "$RUNNER_TEMP/release-notes.md" >>"$GITHUB_STEP_SUMMARY"
       # gh, which the runner already has, rather than a release action (zizmor: superfluous-actions). A
       # prerelease (gate's output: a hyphen in the tag) is marked as one and never made the latest release,
@@ -518,14 +396,14 @@ jobs:
           [ "$PRERELEASE" != true ] || flags=(--prerelease --latest=false)
           notes="$RUNNER_TEMP/release-notes.md"
           draft="$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null)" || draft=""
-          case "$draft" in
-            false)
-              gh release edit "$TAG" --repo "$REPO" --title "$TAG" --notes-file "$notes" "${flags[@]}"
-              echo "::notice title=release::$TAG is already published; its notes were updated, its assets left as they are"
-              exit 0
-              ;;
-            true) gh release edit "$TAG" --repo "$REPO" --title "$TAG" --notes-file "$notes" "${flags[@]}" ;;
-            *) gh release create "$TAG" --repo "$REPO" --draft --verify-tag --title "$TAG" --notes-file "$notes" "${flags[@]}" ;;
-          esac
+          if [ -n "$draft" ]; then
+            gh release edit "$TAG" --repo "$REPO" --title "$TAG" --notes-file "$notes" "${flags[@]}"
+          else
+            gh release create "$TAG" --repo "$REPO" --draft --verify-tag --title "$TAG" --notes-file "$notes" "${flags[@]}"
+          fi
+          [ "$draft" != false ] || {
+            echo "::notice title=release::$TAG is already published; its notes were updated, its assets left as they are"
+            exit 0
+          }
           gh release upload "$TAG" "$BUNDLE" --repo "$REPO" --clobber
           gh release edit "$TAG" --repo "$REPO" --draft=false "${flags[@]}"

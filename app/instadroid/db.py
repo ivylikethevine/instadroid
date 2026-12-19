@@ -381,20 +381,27 @@ def version_pairs(con: sqlite3.Connection) -> list[VersionPair]:
 
 
 def check_selector_drift(
-    con: sqlite3.Connection, cards_per_screen: float, share_captioned: float, share_complete: float
+    con: sqlite3.Connection,
+    cards_per_screen: float,
+    share_captioned: float,
+    share_complete: float,
+    *,
+    baseline_runs: int,
+    min_runs: int,
+    threshold: float,
 ) -> str | None:
-    """Compare this run's parse yield against the rolling average of the last
-    SELECTOR_DRIFT_BASELINE_RUNS successful runs; returns a warning string if any metric falls
-    below SELECTOR_DRIFT_THRESHOLD of its baseline, else None. Requires at least
-    SELECTOR_DRIFT_MIN_RUNS prior runs with a nonzero baseline for a given metric before judging
-    it, so a fresh DB or a quiet account can't false-positive on its first few runs."""
-    if not config.SELECTOR_DRIFT_BASELINE_RUNS:
+    """Compare this run's parse yield against the rolling average of the last `baseline_runs`
+    successful runs (0 turns the check off); returns a warning string if any metric falls below
+    `threshold` of its baseline, else None. Requires at least `min_runs` prior runs with a nonzero
+    baseline for a given metric before judging it, so a fresh DB or a quiet account can't
+    false-positive on its first few runs. The poll loop passes config's SELECTOR_DRIFT_* settings."""
+    if not baseline_runs:
         return None
     rows: list[sqlite3.Row] = sqlrows.fetch_all(
         con.execute(
             "SELECT cards_per_screen, share_captioned, share_complete FROM runs"
             " WHERE error IS NULL AND cards_per_screen IS NOT NULL ORDER BY id DESC LIMIT ?",
-            (config.SELECTOR_DRIFT_BASELINE_RUNS,),
+            (baseline_runs,),
         )
     )
     dropped: list[str] = []
@@ -408,10 +415,10 @@ def check_selector_drift(
     ):
         v: float | None
         baseline_vals: list[float] = [v for r in rows if (v := sqlrows.cell_float(r, key)) is not None]
-        if len(baseline_vals) < config.SELECTOR_DRIFT_MIN_RUNS:
+        if len(baseline_vals) < min_runs:
             continue
         baseline: float = sum(baseline_vals) / len(baseline_vals)
-        if baseline > 0 and current < baseline * config.SELECTOR_DRIFT_THRESHOLD:
+        if baseline > 0 and current < baseline * threshold:
             dropped.append(f"{label} {current:.2f} vs {baseline:.2f} baseline ({len(baseline_vals)} runs)")
     return "selector drift? " + "; ".join(dropped) if dropped else None
 

@@ -20,7 +20,7 @@ import pytest
 import scraper
 from httpx2 import Response
 from igprofiles import BaseProfile
-from instadroid import config, db, diagnostics
+from instadroid import config, db, device, diagnostics
 from shared import sqlrows
 from shared.jsonvalues import JSON as Json
 from shared.jsonvalues import loads
@@ -185,12 +185,14 @@ def record_run_ago(
     error: str | None = None,
     *,
     now: datetime | None = None,
+    new_posts: int = 0,
+    snapshot: device.DeviceSnapshot | None = None,
     **stats: Unpack[db.RunMetrics],
 ) -> None:
-    """A runs row that started and finished `minutes` before `now` (default: the current time), with no
-    device snapshot and no new posts."""
+    """A runs row that started and finished `minutes` before `now` (default: the current time); by
+    default with no device snapshot and no new posts."""
     at: str = ((now or datetime.now(UTC)) - timedelta(minutes=minutes)).isoformat()
-    db.record_run(con, at, at, 0, error, {}, **stats)
+    db.record_run(con, at, at, new_posts, error, snapshot or {}, **stats)
 
 
 def record_drift_baseline(con: sqlite3.Connection, runs: int = 5) -> None:

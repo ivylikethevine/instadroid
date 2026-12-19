@@ -1,0 +1,15 @@
+name: Dev environment
+# The locked dev tools and app requirements, then the project itself (app/ on the path, and the dev
+# commands): basedpyright resolves imports against them and the suite runs in them. --no-build-isolation
+# builds the project with the locked setuptools instead of fetching an unhashed one.
+description: Set up Python and install the locked app and dev requirements and the project
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.14"
+        cache: pip
+    - shell: bash
+      run: pip install --require-hashes -r app/requirements.txt -r requirements-dev.txt && pip install --no-build-isolation --no-deps -e .

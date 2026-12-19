@@ -157,9 +157,22 @@ idempotent, one adb round trip; `TUNE_ON_CONNECT=0` skips it, and `scraper.py tu
 hand, e.g. after a `/data/system` reset.
 
 The password doesn't have to live in `.env`: `IG_PASSWORD_FILE` (and `IG_USERNAME_FILE`) read the value
-from a file instead, such as a Docker secret mounted at `/run/secrets/` — `docker-compose.yml` has a
-commented `secrets:` example. `FEED_TOKEN`, `ALERT_URL`, `HEARTBEAT_URL` and `READER_REFRESH_URLS` accept a `_FILE`
-variant the same way. Setting both forms of one, or a file the app can't read, stops the process with an error.
+from a file instead, such as a Docker secret mounted at `/run/secrets/`. `FEED_TOKEN`, `ALERT_URL`,
+`HEARTBEAT_URL` and `READER_REFRESH_URLS` accept a `_FILE` variant the same way. Setting both forms of
+one, or a file the app can't read, stops the process with an error. To use a secret, write the password
+alone into `local/secrets/ig_password`, readable by uid 1000 (the app's user) and nobody else, write
+this override to `local/secrets/compose.yml`, and set `IG_PASSWORD_FILE=/run/secrets/ig_password` and
+`COMPOSE_FILE=docker-compose.yml:local/secrets/compose.yml` in `.env`, which makes every `docker compose`
+command read the override too:
+
+```yaml
+services:
+  app:
+    secrets: [ig_password]
+secrets:
+  ig_password:
+    file: ./local/secrets/ig_password # paths are relative to docker-compose.yml's folder
+```
 
 The `app` container installs Instagram on the device itself the first time it finds it missing:
 `ensure_logged_in()` fetches it with `apkeep` (built into the image, from APKPure) and
