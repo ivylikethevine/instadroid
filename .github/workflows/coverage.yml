@@ -52,9 +52,18 @@ jobs:
       contents: read
       actions: read # the figures CI measured, from another workflow run
     steps:
+      # block: the checkout, the API the measured run is found through, the
+      # cache and artifact service, and PyPI for the hashed requirements when
+      # this run measures.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            pypi.org:443
+            files.pythonhosted.org:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -119,9 +128,17 @@ jobs:
       actions: read # main's artifact, from another workflow run
       pull-requests: write # post or edit the comment
     steps:
+      # block: the checkout, the artifact service, and the API the artifacts
+      # are found and the comment written through; gh reached
+      # cafe.github.com, a GitHub host, from the comment step in one run.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            cafe.github.com:443
+            results-receiver.actions.githubusercontent.com:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

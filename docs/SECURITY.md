@@ -122,9 +122,9 @@ fresh APK install trusting APKPure. They're listed under
 
 - **Workflows.** Every GitHub Action is pinned to a commit SHA, checkouts use
   `persist-credentials: false`, and workflow tokens default to read-only, with writes granted per
-  job. Every job starts with `step-security/harden-runner`, which records the runner's network
-  egress, and blocks everything but an allowlist in the release jobs that hold write and signing
-  tokens. actionlint, zizmor and `.github/scripts/lint_workflows.sh` lint the workflows themselves,
+  job. Every job starts with `step-security/harden-runner`, which blocks the runner's network
+  egress to an allowlist, except in three jobs whose reach is not a fixed list
+  ([CONTRIBUTING.md](CONTRIBUTING.md#what-ci-runs) names them). actionlint, zizmor and `.github/scripts/lint_workflows.sh` lint the workflows themselves,
   and CodeQL analyses them.
 - **Pinned tools.** The CI tools are installed from release assets pinned by SHA-256 in
   `.config/mise/mise.lock`, and

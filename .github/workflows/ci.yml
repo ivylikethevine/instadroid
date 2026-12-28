@@ -52,9 +52,14 @@ jobs:
       deps: ${{ steps.gate.outputs.deps }}
       reuse-run: ${{ steps.reuse.outputs.run }}
     steps:
+      # block: the checkout, and the API the paths filter, the run lookup and
+      # the mirrored checks go through.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
       # Only a push reads the tree (find_tree_run.sh, and paths-filter's diff); a pull request's files
       # come through the API.
       - if: github.event_name == 'push'
@@ -134,9 +139,21 @@ jobs:
       contents: read
       pull-requests: read # gitleaks lists the PR's commits via the API when scanning a PR
     steps:
+      # block: the checkout, the API gitleaks and zizmor's online audits read,
+      # the cache service, the pinned tools' and gitleaks' release downloads,
+      # the npm registry, and PyPI for the pinned dev requirements.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            objects.githubusercontent.com:443
+            registry.npmjs.org:443
+            pypi.org:443
+            files.pythonhosted.org:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -197,9 +214,16 @@ jobs:
           - { check: python, name: "Lint (ruff + basedpyright)", timeout: 5 }
           - { check: test, name: "Unit tests", timeout: 10 }
     steps:
+      # block: the checkout, the cache and artifact service, and PyPI for the
+      # hashed requirements.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            pypi.org:443
+            files.pythonhosted.org:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -218,9 +242,16 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
+      # block: the checkout, the cache service, and PyPI, which pip-audit
+      # installs from and whose vulnerability API it reads.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            pypi.org:443
+            files.pythonhosted.org:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -242,9 +273,33 @@ jobs:
       contents: read
       security-events: write # upload the image scan to code scanning
     steps:
+      # block: the checkout, the API code scanning takes the SARIF through,
+      # the cache service (setup-tools' and buildx's type=gha), the pinned
+      # tools' release downloads; what the image build reaches: Docker Hub
+      # (its layers from CloudFront or S3), sigstore's trust root that buildx
+      # fetches, Debian's archive, PyPI, and the apkeep release; and trivy's
+      # database, its ghcr.io fallback and its version check.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            objects.githubusercontent.com:443
+            registry-1.docker.io:443
+            auth.docker.io:443
+            production.cloudfront.docker.com:443
+            docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443
+            tuf-repo-cdn.sigstore.dev:443
+            deb.debian.org:80
+            pypi.org:443
+            files.pythonhosted.org:443
+            mirror.gcr.io:443
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
+            check.trivy.dev:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -309,9 +364,15 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
+      # block: the dependency graph's API, and the deps.dev and Scorecard APIs
+      # the action reads for each changed dependency.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            api.deps.dev:443
+            api.securityscorecards.dev:443
       # Fails a pull request that adds a dependency with a known vulnerability of high severity or worse.
       - uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
         with:
@@ -327,9 +388,15 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
+      # block: the checkout, the API the tree is read from, and the artifact
+      # service.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            results-receiver.actions.githubusercontent.com:443
       - name: Every job passed or was skipped
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
