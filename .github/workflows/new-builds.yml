@@ -26,9 +26,23 @@ jobs:
       contents: read
       issues: write # open, refresh or close the tracking issue
     steps:
+      # block: the checkout, the API the tracking issue is written through,
+      # the apkeep release, PyPI for the locked requirements, and APKPure's
+      # API and the two hosts its APKs download from. A run that fails to
+      # list or download after APKPure moves its CDN names the host to add.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            release-assets.githubusercontent.com:443
+            objects.githubusercontent.com:443
+            pypi.org:443
+            files.pythonhosted.org:443
+            api.pureapk.com:443
+            download.pureapk.com:443
+            data.winudf.com:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

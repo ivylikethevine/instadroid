@@ -41,9 +41,14 @@ jobs:
     outputs:
       prerelease: ${{ steps.tag.outputs.prerelease }}
     steps:
+      # block: the checkout, and the API the tag, main and ci.yml's runs are
+      # read through.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
       # allowed_signers from the tagged commit, which the gate requires to be on main: a key reaches it
       # only through a reviewed merge.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,9 +81,29 @@ jobs:
       image: ${{ steps.image.outputs.image }}
       digest: ${{ steps.build.outputs.digest }}
     steps:
+      # block: the checkout, the API metadata-action reads, ghcr.io and the
+      # host its layers come from (the push, and the smoke test's pull); what
+      # the uncached build reaches: Docker Hub (its layers from CloudFront or
+      # S3), sigstore's trust root that buildx fetches, Debian's archive,
+      # PyPI, and the apkeep release.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
+            registry-1.docker.io:443
+            auth.docker.io:443
+            production.cloudfront.docker.com:443
+            docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443
+            tuf-repo-cdn.sigstore.dev:443
+            deb.debian.org:80
+            pypi.org:443
+            files.pythonhosted.org:443
+            release-assets.githubusercontent.com:443
+            objects.githubusercontent.com:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -144,9 +169,25 @@ jobs:
       packages: read # pull the pushed digest
       security-events: write # upload the SARIF to code scanning
     steps:
+      # block: the checkout, the API code scanning takes the SARIF through,
+      # the cache service, and the release hosts that serve trivy on a
+      # setup-tools cache miss; ghcr.io and the host its layers come from,
+      # for the image and for trivy's database when mirror.gcr.io fails; and
+      # trivy's version check. image-scan.yml's published-image job holds the
+      # same list.
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            objects.githubusercontent.com:443
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
+            mirror.gcr.io:443
+            check.trivy.dev:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
